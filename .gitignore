@@ -1,0 +1,8 @@
+﻿node_modules/
+.worktrees/
+.superpowers/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+tmp/
+coverage/
