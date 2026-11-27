@@ -792,9 +792,9 @@ function isProtectedShellCommand(cmd, protectedDirs) {
   if (typeof cmd !== "string" || !cmd.trim()) return false;
   if (isSafeAisanityCliInvocation(cmd, protectedDirs)) return false;
 
-  // Piping a directory listing into a deleting verb can reach anything,
-  // including the ledger, without ever naming it. This is unprovable by
-  // static inspection, so it is refused rather than trusted.
+  // Piping a listing into a removing verb can reach anything, including the
+  // ledger, without ever naming it. Static inspection cannot prove the target,
+  // so it is refused — unless a human operator has explicitly unlocked.
   if (refusesUnprovableIndirection(cmd)) return true;
 
   if (referencesProtectedTokens(cmd, protectedDirs)) return true;
@@ -988,8 +988,20 @@ export function createEngine({ homeDir } = {}) {
                 );
               }
             }
-          } else if (target.kind === "shell" && target.command) {
-            if (isProtectedShellCommand(target.command, protectedDirs)) {
+          }
+        }
+
+        // Shell protection is checked INDEPENDENTLY of the lease and of the
+        // file-mutation branch above. The indirection refusal is deliberately
+        // blunt (a piped listing can reach anything), so a human who unlocked
+        // may still run it; every path-token rule stays in force regardless.
+        if (target.kind === "shell" && target.command) {
+          if (isProtectedShellCommand(target.command, protectedDirs)) {
+            const indirectionOnly =
+              refusesUnprovableIndirection(target.command) &&
+              !referencesProtectedTokens(target.command, protectedDirs) &&
+              !resolvesIntoProtectedDir(target.command, protectedDirs);
+            if (!(indirectionOnly && ledger.hasActiveOperatorLease())) {
               blockWithGate(
                 GATE_CODES.PROTECTED_PATH,
                 "Shell access to protected Ai-Sanity ledger or host hook configuration is locked without an active human operator lease.",
