@@ -106,6 +106,38 @@ CREATE TABLE IF NOT EXISTS events (
 
 CREATE INDEX IF NOT EXISTS idx_events_session_agent
   ON events (workspace_id, session_id, agent_id, seq);
+
+CREATE TABLE IF NOT EXISTS observer_heartbeats (
+  workspace_id TEXT NOT NULL,
+  host TEXT NOT NULL,
+  first_pulse_at INTEGER NOT NULL,
+  last_pulse_at INTEGER NOT NULL,
+  calls_guarded INTEGER NOT NULL DEFAULT 0,
+  blocks_count INTEGER NOT NULL DEFAULT 0,
+  faults_count INTEGER NOT NULL DEFAULT 0,
+  last_tool TEXT,
+  last_session_id TEXT,
+  last_agent_id TEXT,
+  PRIMARY KEY (workspace_id, host)
+);
+
+CREATE TABLE IF NOT EXISTS observer_incidents (
+  incident_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts INTEGER NOT NULL,
+  workspace_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  host TEXT NOT NULL,
+  severity TEXT NOT NULL CHECK (severity IN ('info', 'warn', 'critical')),
+  code TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  action TEXT NOT NULL,
+  surfaced INTEGER NOT NULL DEFAULT 0,
+  detail_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_observer_incidents_ws
+  ON observer_incidents (workspace_id, incident_id DESC);
 `;
 
 /**
@@ -433,7 +465,47 @@ export function openLedger({ homeDir } = {}) {
      LIMIT ?
   `);
   const stmtListWorkspaceFiles = db.prepare(
-    "SELECT rel_path, size, line_count, updated_at FROM workspace_files WHERE workspace_id = ? ORDER BY updated_at DESC, rel_path ASC",
+    "SELECT rel_path, size, line_count, digest, updated_at FROM workspace_files WHERE workspace_id = ? ORDER BY updated_at DESC, rel_path ASC",
+  );
+  const stmtRecordHeartbeat = db.prepare(`
+    INSERT INTO observer_heartbeats (
+      workspace_id, host, first_pulse_at, last_pulse_at, calls_guarded, blocks_count, faults_count, last_tool, last_session_id, last_agent_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT (workspace_id, host) DO UPDATE SET
+      last_pulse_at = excluded.last_pulse_at,
+      calls_guarded = observer_heartbeats.calls_guarded + excluded.calls_guarded,
+      blocks_count = observer_heartbeats.blocks_count + excluded.blocks_count,
+      faults_count = observer_heartbeats.faults_count + excluded.faults_count,
+      last_tool = COALESCE(excluded.last_tool, observer_heartbeats.last_tool),
+      last_session_id = COALESCE(excluded.last_session_id, observer_heartbeats.last_session_id),
+      last_agent_id = COALESCE(excluded.last_agent_id, observer_heartbeats.last_agent_id)
+  `);
+  const stmtListHeartbeats = db.prepare(
+    "SELECT * FROM observer_heartbeats WHERE workspace_id = ? ORDER BY last_pulse_at DESC",
+  );
+  const stmtInsertIncident = db.prepare(`
+    INSERT INTO observer_incidents (
+      ts, workspace_id, session_id, agent_id, host, severity, code, summary, action, surfaced, detail_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+  `);
+  const stmtGetIncidentById = db.prepare("SELECT * FROM observer_incidents WHERE incident_id = ?");
+  const stmtListIncidentsWs = db.prepare(
+    "SELECT * FROM observer_incidents WHERE workspace_id = ? ORDER BY incident_id DESC LIMIT ?",
+  );
+  const stmtListIncidentsSession = db.prepare(
+    "SELECT * FROM observer_incidents WHERE workspace_id = ? AND session_id = ? ORDER BY incident_id DESC LIMIT ?",
+  );
+  const stmtNextUnsurfacedIncident = db.prepare(`
+    SELECT * FROM observer_incidents
+     WHERE workspace_id = ?
+       AND session_id = ?
+       AND surfaced = 0
+       AND severity IN ('warn', 'critical')
+     ORDER BY CASE severity WHEN 'critical' THEN 0 ELSE 1 END ASC, incident_id DESC
+     LIMIT 1
+  `);
+  const stmtMarkSessionIncidentsSurfaced = db.prepare(
+    "UPDATE observer_incidents SET surfaced = 1 WHERE workspace_id = ? AND session_id = ? AND surfaced = 0",
   );
 
   const stmtSetLease = db.prepare(`
@@ -885,6 +957,123 @@ export function openLedger({ homeDir } = {}) {
       return Boolean(row && Number(row.unlocked_until_ms) > nowMs);
     },
 
+    listWorkspaceFiles(workspaceId) {
+      return stmtListWorkspaceFiles.all(String(workspaceId));
+    },
+
+    recordHeartbeat({
+      workspaceId,
+      host = "cli",
+      callsDelta = 0,
+      blocksDelta = 0,
+      faultsDelta = 0,
+      toolName = null,
+      sessionId = null,
+      agentId = null,
+    }) {
+      const now = Date.now();
+      stmtRecordHeartbeat.run(
+        String(workspaceId),
+        String(host || "cli"),
+        now,
+        now,
+        Math.max(0, Math.trunc(Number(callsDelta) || 0)),
+        Math.max(0, Math.trunc(Number(blocksDelta) || 0)),
+        Math.max(0, Math.trunc(Number(faultsDelta) || 0)),
+        toolName ? String(toolName) : null,
+        sessionId ? String(sessionId) : null,
+        agentId ? String(agentId) : null,
+      );
+    },
+
+    listHeartbeats(workspaceId) {
+      return stmtListHeartbeats.all(String(workspaceId));
+    },
+
+    recordIncident({
+      workspaceId,
+      sessionId = "default",
+      agentId = "main",
+      host = "cli",
+      severity = "warn",
+      code,
+      summary,
+      action,
+      detail = {},
+    }) {
+      const now = Date.now();
+      const normSev = ["info", "warn", "critical"].includes(severity) ? severity : "warn";
+      const info = stmtInsertIncident.run(
+        now,
+        String(workspaceId),
+        String(sessionId),
+        String(agentId),
+        String(host),
+        normSev,
+        String(code || "ANOMALY"),
+        String(summary || ""),
+        String(action || ""),
+        JSON.stringify(detail ?? {}),
+      );
+      const row = stmtGetIncidentById.get(Number(info.lastInsertRowid));
+      return {
+        incidentId: Number(row.incident_id),
+        ts: Number(row.ts),
+        workspaceId: String(row.workspace_id),
+        sessionId: String(row.session_id),
+        agentId: String(row.agent_id),
+        host: String(row.host),
+        severity: String(row.severity),
+        code: String(row.code),
+        summary: String(row.summary),
+        action: String(row.action),
+        surfaced: Boolean(row.surfaced),
+      };
+    },
+
+    listIncidents({ workspaceId, sessionId = null, limit = 20 } = {}) {
+      const cap = Math.max(1, Math.min(100, Math.trunc(Number(limit) || 20)));
+      const rows = sessionId
+        ? stmtListIncidentsSession.all(String(workspaceId), String(sessionId), cap)
+        : stmtListIncidentsWs.all(String(workspaceId), cap);
+      return rows.map((r) => ({
+        incidentId: Number(r.incident_id),
+        ts: Number(r.ts),
+        workspaceId: String(r.workspace_id),
+        sessionId: String(r.session_id),
+        agentId: String(r.agent_id),
+        host: String(r.host),
+        severity: String(r.severity),
+        code: String(r.code),
+        summary: String(r.summary),
+        action: String(r.action),
+        surfaced: Boolean(r.surfaced),
+        detail: (() => {
+          try {
+            return JSON.parse(r.detail_json || "{}");
+          } catch {
+            return {};
+          }
+        })(),
+      }));
+    },
+
+    consumeUnsurfacedIncident({ workspaceId, sessionId }) {
+      return withImmediateTx(() => {
+        const row = stmtNextUnsurfacedIncident.get(String(workspaceId), String(sessionId)) ?? undefined;
+        if (!row) return null;
+        stmtMarkSessionIncidentsSurfaced.run(String(workspaceId), String(sessionId));
+        return {
+          incidentId: Number(row.incident_id),
+          ts: Number(row.ts),
+          severity: String(row.severity),
+          code: String(row.code),
+          summary: String(row.summary),
+          action: String(row.action),
+        };
+      });
+    },
+
     resetLedger({ keepPins = false, keepWorkspaces = false } = {}) {
       withImmediateTx(() => {
         db.exec("DELETE FROM events;");
@@ -892,7 +1081,10 @@ export function openLedger({ homeDir } = {}) {
         db.exec("DELETE FROM agent_sessions;");
         db.exec("DELETE FROM workspace_files;");
         db.exec("DELETE FROM operator_leases;");
+        db.exec("DELETE FROM observer_heartbeats;");
+        db.exec("DELETE FROM observer_incidents;");
         db.exec("DELETE FROM sqlite_sequence WHERE name = 'events';");
+        db.exec("DELETE FROM sqlite_sequence WHERE name = 'observer_incidents';");
         if (!keepPins) {
           db.exec("DELETE FROM pins;");
           db.exec("DELETE FROM sqlite_sequence WHERE name = 'pins';");

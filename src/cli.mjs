@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { EXIT_CODES, GATE_CODES, SanityGateError } from "./core/errors.mjs";
 import { createEngine, isVerificationCommand } from "./core/guards.mjs";
+import { buildObserverAgentMarkdown, formatWatchHumanReport } from "./core/observer.mjs";
 import { runSelfTest } from "./core/selftest.mjs";
 import { runJsonHook } from "./adapters/hook-runner.mjs";
 import { startMcpServer } from "./adapters/mcp-server.mjs";
@@ -131,10 +132,18 @@ function parseFlags(args) {
     claude: false,
     cursor: false,
     keepPins: false,
+    once: false,
+    resetAnchor: false,
+    resetLedger: false,
+    anchor: false,
+    ledger: false,
+    homeDir: null,
     session: null,
     agent: null,
     configDir: null,
     minutes: 5,
+    interval: 1500,
+    limit: 20,
     positionals: [],
   };
 
@@ -142,6 +151,24 @@ function parseFlags(args) {
     const token = args[i];
     if (token === "--json") {
       flags.json = true;
+    } else if (token === "--once") {
+      flags.once = true;
+    } else if (token === "--reset-anchor") {
+      flags.resetAnchor = true;
+    } else if (token === "--reset-ledger") {
+      flags.resetLedger = true;
+    } else if (token === "--home-dir" && i + 1 < args.length) {
+      flags.homeDir = args[++i];
+    } else if (token.startsWith("--home-dir=")) {
+      flags.homeDir = token.slice("--home-dir=".length);
+    } else if (token === "--interval" && i + 1 < args.length) {
+      flags.interval = Number(args[++i]);
+    } else if (token.startsWith("--interval=")) {
+      flags.interval = Number(token.slice("--interval=".length));
+    } else if (token === "--limit" && i + 1 < args.length) {
+      flags.limit = Number(args[++i]);
+    } else if (token.startsWith("--limit=")) {
+      flags.limit = Number(token.slice("--limit=".length));
     } else if (token === "--global" || token === "-g") {
       flags.global = true;
     } else if (token === "--opencode") {
@@ -197,6 +224,8 @@ function formatHelp() {
     "",
     "Usage:",
     "  aisanity status [--json] [--session <id>] [--agent <id>]",
+    "  aisanity watch [--once] [--interval <ms>] [--json] [--session <id>] [--agent <id>]",
+    "  aisanity incidents [--json] [--limit <n>]",
     "  aisanity brief [--json] [--session <id>] [--agent <id>]",
     "  aisanity recall [query...] [--json]",
     "  aisanity pin <url|rule|fact> <text...> [--global]",
@@ -316,6 +345,12 @@ export async function runCli(argv = [], io = {}) {
         ].join("\n");
         fs.writeFileSync(loaderPath, loaderSource, "utf8");
         writtenFiles.push(loaderPath);
+
+        const agentsDir = path.join(ocRoot, "agents");
+        fs.mkdirSync(agentsDir, { recursive: true });
+        const observerAgentPath = path.join(agentsDir, "aisanity-observer.md");
+        fs.writeFileSync(observerAgentPath, buildObserverAgentMarkdown(), "utf8");
+        writtenFiles.push(observerAgentPath);
       }
 
       const snippetRoot = flags.configDir
@@ -502,6 +537,8 @@ export async function runCli(argv = [], io = {}) {
         : path.join(os.homedir(), ".config", "opencode");
       const ocLoaderPath = path.join(ocRoot, "plugins", "ai-sanity.js");
       const opencodeInstalled = fs.existsSync(ocLoaderPath);
+      const observerAgentPath = path.join(ocRoot, "agents", "aisanity-observer.md");
+      const observerInstalled = fs.existsSync(observerAgentPath);
       const selftest = runSelfTest();
       const ok = Boolean(chain.ok && secretOk && selftest.ok);
       const report = {
@@ -515,6 +552,7 @@ export async function runCli(argv = [], io = {}) {
         chain,
         secretKeyBytes: secretSize,
         opencodePlugin: { path: ocLoaderPath, installed: opencodeInstalled },
+        observerAgent: { path: observerAgentPath, installed: observerInstalled },
         selftest,
       };
 
@@ -558,6 +596,65 @@ export async function runCli(argv = [], io = {}) {
         if (st.agents.length > 0) {
           writeOut(
             `  Active agents (${st.agents.length}): ${st.agents.map((a) => `${a.sessionId}/${a.agentId}[${a.host}]`).join(", ")}\n`,
+          );
+        }
+      }
+      return EXIT_CODES.OK;
+    }
+
+    if (cmd === "watch") {
+      const flags = parseFlags(rest);
+      const sessionId = flags.session || env?.AISANITY_SESSION || "default";
+      const agentId = flags.agent || env?.AISANITY_AGENT || "main";
+      const isInteractive = Boolean(
+        io.isTTY ?? (Boolean(process.stdin?.isTTY) && Boolean(process.stdout?.isTTY)),
+      );
+
+      if (flags.once || flags.json || !isInteractive) {
+        const snap = engine.getWatchSnapshot({ workspaceCwd: cwd, sessionId, agentId, host: "cli" });
+        if (flags.json) {
+          writeOut(`${JSON.stringify(snap, null, 2)}\n`);
+        } else {
+          writeOut(formatWatchHumanReport(snap));
+        }
+        return EXIT_CODES.OK;
+      }
+
+      const refreshMs = Math.max(500, Math.trunc(Number(flags.interval) || 1500));
+      await new Promise((resolve) => {
+        const render = () => {
+          const snap = engine.getWatchSnapshot({ workspaceCwd: cwd, sessionId, agentId, host: "cli" });
+          writeOut(`\x1b[2J\x1b[H${formatWatchHumanReport(snap)}\nPress Ctrl+C to exit Watchtower.\n`);
+        };
+        render();
+        const timer = setInterval(render, refreshMs);
+        const stop = () => {
+          clearInterval(timer);
+          process.off("SIGINT", stop);
+          process.off("SIGTERM", stop);
+          resolve();
+        };
+        process.on("SIGINT", stop);
+        process.on("SIGTERM", stop);
+      });
+      return EXIT_CODES.OK;
+    }
+
+    if (cmd === "incidents") {
+      const flags = parseFlags(rest);
+      const rows = engine.listIncidents({
+        workspaceCwd: cwd,
+        sessionId: flags.session || null,
+        limit: flags.limit,
+      });
+      if (flags.json) {
+        writeOut(`${JSON.stringify(rows, null, 2)}\n`);
+      } else if (rows.length === 0) {
+        writeOut("No observer incidents recorded for this workspace.\n");
+      } else {
+        for (const inc of rows) {
+          writeOut(
+            `${new Date(inc.ts).toISOString()} [${inc.severity.toUpperCase()}] ${inc.code} (${inc.sessionId}/${inc.agentId}): ${inc.summary}\n  -> Fix: ${inc.action}\n`,
           );
         }
       }

@@ -79,7 +79,7 @@ same thing everywhere.
 
 | Band | Behaviour |
 |---|---|
-| **85–100 `HEALTHY`** | Silent. Zero prompt injection, zero stdout mutation, full tool access. |
+| **85–100 `HEALTHY`** | Zero nudges, zero stdout mutation, full tool access. Static `<aisanity-knowledge>` capsule stays 100% prompt-prefix cache-identical across turns. |
 | **70–84 `STRAINED`** | One bounded `<aisanity-nudge>` (≤ 280 chars) naming the stale files or unverified count. Vanishes once S ≥ 85. |
 | **0–69 `CRITICAL`** | `SANITY_BREAKER`. Mutations refused; reads and recovery commands still allowed. |
 
@@ -88,8 +88,8 @@ same thing everywhere.
 | `load` | Cumulative bytes since start or last compaction |
 |---|---|
 | `low` | < 200 KB (~50k tokens) |
-| `mod` | 200–600 KB (~50–150k tokens) |
-| `high` | > 600 KB — delegate to a subagent |
+| `mod` | 200–600 KB (~50–150k tokens) — emits band-latched `<aisanity-working-memory>` |
+| `high` | > 600 KB — emits `<aisanity-working-memory>` and recommends delegating subtasks |
 
 ### Recovery is real, not a reset
 
@@ -99,10 +99,35 @@ anything: if the file is still stale, S stays down.
 
 ---
 
+## Persistent Context Knowledge (With and Without Compaction)
+
+Agents lose critical context in two ways: **auto-compaction** strips specifics, and **long uncompacted sessions** bury early links and constraints in the middle of the context window. `aisanity` prevents both without churning prompt caches:
+
+1. **Byte-Stable `<aisanity-knowledge>` Capsule (Active Without Compaction):** Pinned `url`, `rule`, and `fact` items plus recently **verified** workspace hotspot files (`updated only on verify_pass`, zero timestamps/turn counters) are injected identically across turns, preserving 100% provider KV prompt-prefix caching while keeping every session and spawned subagent grounded.
+2. **Automatic Prompt URL Harvesting:** Links shared by the user in prompts (`https://...`) are automatically extracted (filtering localhost/schema noise and redacting secret query tokens) and pinned to the workspace ledger.
+3. **Quantized High-Load Working Memory (`mod` / `high`):** When uncompacted sessions cross 200 KB / 600 KB, a band-latched `<aisanity-working-memory>` block keeps session edits and unverified files visible without per-turn byte-count churn.
+4. **Compaction Survival + On-Demand Recall:** On compaction (`compaction` / `PreCompact`), pins, verified hotspots, and active session files are injected together. Anytime, run `aisanity brief` or `aisanity recall <query>` (or call `vitals` with `query` / `brief: true`).
+
+---
+
+## Watchtower & `@aisanity-observer` Subagent
+
+Because `aisanity` stays silent inside prompts when healthy, you need deterministic proof that hooks are actually firing over multi-hour sessions—plus plain-English guidance whenever something unusual happens:
+
+- **Live Watchtower (`aisanity watch`):** Shows real hook proof-of-life (`ACTIVE` with last-pulse age and guarded call count vs. `IDLE` / `NEVER_SEEN`), HMAC chain integrity, multi-agent Sanity scores, `SILENT_BYPASS` detection (files edited on disk while hooks were idle), and translated remedies.
+- **Incident Feed (`aisanity incidents`):** Translates `PROTECTED_PATH_ATTEMPT`, `TAMPER_DETECTED`, `BREAKER_TRIP`, `REPEAT_LOOP_CAUGHT`, `GATE_SPIKE` (3+ blocks in 2 min), `INTERNAL_FAULT`, and `UNVERIFIED_SUBAGENT` into plain-English **what happened + exact fix command**, surfacing a one-shot `<aisanity-observer-alert>` card once per incident without idle API burn.
+- **Read-Only `@aisanity-observer` Subagent:** `aisanity init --opencode` installs `~/.config/opencode/agents/aisanity-observer.md` (`edit: deny`, `write: deny`, mutating-shell `deny`) so you can ask `@aisanity-observer is everything fine?` anytime after hours of work for an evidence-backed health check.
+
+---
+
 ## Commands
 
 ```bash
 aisanity status [--json] [--session <id>] [--agent <id>]
+aisanity watch [--once] [--interval <ms>] [--json] [--session <id>] [--agent <id>]
+aisanity incidents [--json] [--limit <n>]
+aisanity brief [--json] [--session <id>] [--agent <id>]
+aisanity recall [query...] [--json]
 aisanity heal [--session <id>] [--agent <id>]
 aisanity verify -- <command...>
 aisanity handoff-check [--json]
@@ -115,6 +140,7 @@ aisanity mcp
 aisanity init [--global] [--opencode] [--claude] [--cursor]
 aisanity doctor [--json]
 aisanity selftest [--json]
+aisanity repair [--reset-anchor] [--reset-ledger]
 aisanity operator <unlock|lock|reset-ledger> [--minutes 5]
 ```
 

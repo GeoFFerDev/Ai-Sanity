@@ -6,6 +6,11 @@ import { GATE_CODES, SanityGateError } from "./errors.mjs";
 import { canonicalizePath, computeFileDigest, toWorkspaceRelPath } from "./digest.mjs";
 import { openLedger } from "./ledger.mjs";
 import { checkWorkspaceHandoff, deriveAgentVitals } from "./vitals.mjs";
+import {
+  checkGateSpikeAndRecord,
+  computeWatchSnapshot,
+  formatObserverAlertBlock,
+} from "./observer.mjs";
 
 const READ_TOOLS = new Set([
   "read",
@@ -79,6 +84,8 @@ const BREAKER_ALLOWED_OTHER_TOOLS = new Set([
   "handoff_check",
   "brief",
   "recall",
+  "watch",
+  "incidents",
 ]);
 
 const MAX_NUDGE_CHARS = 280;
@@ -580,7 +587,7 @@ function isSingleReadOnlySegment(rawSeg) {
   if (!s) return false;
 
   if (
-    /^aisanity(?:\.mjs|\.js|\.cmd|\.exe)?\s+(?:status|pins|pin|heal|verify|handoff-check|doctor|selftest|brief|recall)(?:\s|$)/i.test(
+    /^aisanity(?:\.mjs|\.js|\.cmd|\.exe)?\s+(?:status|pins|pin|heal|verify|handoff-check|doctor|selftest|brief|recall|watch|incidents)(?:\s|$)/i.test(
       s,
     )
   ) {
@@ -959,7 +966,7 @@ function isSafeAisanityCliInvocation(cmd, protectedDirs) {
   }
 
   const safeMatch = head.match(
-    /^aisanity(?:\.mjs|\.js|\.cmd|\.exe)?\s+(status|pins|pin|heal|handoff-check|doctor|selftest|brief|recall)(?:\s+(.*))?$/i,
+    /^aisanity(?:\.mjs|\.js|\.cmd|\.exe)?\s+(status|pins|pin|heal|handoff-check|doctor|selftest|brief|recall|watch|incidents)(?:\s+(.*))?$/i,
   );
   if (!safeMatch) return false;
 
@@ -1123,6 +1130,31 @@ export function createEngine({ homeDir } = {}) {
           chainFault = String(err?.message ?? err);
         }
         if (!chain.ok && (target.kind === "write" || target.kind === "edit" || target.kind === "shell")) {
+          try {
+            const ws = ledger.resolveWorkspace(ctx?.workspaceCwd ?? ctx?.cwd ?? process.cwd());
+            const host = String(ctx?.host ?? "cli");
+            const sessionId = String(ctx?.sessionId ?? "default");
+            const agentId = String(ctx?.agentId ?? "main");
+            ledger.recordHeartbeat({
+              workspaceId: ws.workspaceId,
+              host,
+              blocksDelta: 1,
+              toolName: String(ctx?.toolName ?? ""),
+              sessionId,
+              agentId,
+            });
+            checkGateSpikeAndRecord(ledger, {
+              workspaceId: ws.workspaceId,
+              sessionId,
+              agentId,
+              host,
+              code: GATE_CODES.TAMPERED,
+              toolName: String(ctx?.toolName ?? ""),
+              detail: chain.reason ?? "tampered chain",
+            });
+          } catch {
+            // Preserve fail-closed throw.
+          }
           throw new SanityGateError(
             GATE_CODES.TAMPERED,
             `Ledger integrity verification failed (${chain.reason ?? "tampered chain"}). Operator action required.`,
@@ -1133,12 +1165,34 @@ export function createEngine({ homeDir } = {}) {
           // Record the fault for the operator without blocking the work.
           try {
             const ws = ledger.resolveWorkspace(ctx?.workspaceCwd ?? ctx?.cwd ?? process.cwd());
+            const host = String(ctx?.host ?? "cli");
+            const sessionId = String(ctx?.sessionId ?? "default");
+            const agentId = String(ctx?.agentId ?? "main");
             ledger.appendEvent({
               workspaceId: ws.workspaceId,
-              sessionId: String(ctx?.sessionId ?? "default"),
-              agentId: String(ctx?.agentId ?? "main"),
+              sessionId,
+              agentId,
               kind: "internal_fault",
               payload: { phase: "verifyChain", message: chainFault },
+            });
+            ledger.recordHeartbeat({
+              workspaceId: ws.workspaceId,
+              host,
+              faultsDelta: 1,
+              toolName: String(ctx?.toolName ?? ""),
+              sessionId,
+              agentId,
+            });
+            ledger.recordIncident({
+              workspaceId: ws.workspaceId,
+              sessionId,
+              agentId,
+              host,
+              severity: "critical",
+              code: "INTERNAL_FAULT",
+              summary: `Guard verifyChain caught internal error and failed open: ${chainFault}`,
+              action: "Run 'aisanity doctor --json' and 'aisanity selftest' to inspect guard health.",
+              detail: { phase: "verifyChain", message: chainFault },
             });
           } catch {
             // Never let fault reporting become the fault.
@@ -1157,6 +1211,14 @@ export function createEngine({ homeDir } = {}) {
           parentAgentId,
           host,
         });
+        ledger.recordHeartbeat({
+          workspaceId,
+          host,
+          callsDelta: 1,
+          toolName: String(ctx?.toolName ?? ""),
+          sessionId,
+          agentId,
+        });
 
         const blockWithGate = (code, detail, meta = {}) => {
           try {
@@ -1174,6 +1236,25 @@ export function createEngine({ homeDir } = {}) {
                 detail,
                 ...meta,
               },
+            });
+            ledger.recordHeartbeat({
+              workspaceId,
+              host,
+              blocksDelta: 1,
+              toolName: String(ctx?.toolName ?? ""),
+              sessionId,
+              agentId,
+            });
+            checkGateSpikeAndRecord(ledger, {
+              workspaceId,
+              sessionId,
+              agentId,
+              host,
+              code,
+              toolName: String(ctx?.toolName ?? ""),
+              relPath: meta.relPath ?? null,
+              detail,
+              meta,
             });
           } catch {
             // Preserve fail-closed throw even if ledger append fails.
@@ -1379,13 +1460,33 @@ export function createEngine({ homeDir } = {}) {
         }
         try {
           if (resolved) {
+            const msg = String(err?.message ?? err);
             ledger.appendEvent({
               workspaceId: resolved.workspaceId,
               sessionId: resolved.sessionId,
               agentId: resolved.agentId,
               kind: "internal_fault",
               toolName: String(ctx?.toolName ?? ""),
-              payload: { phase: "beforeTool", message: String(err?.message ?? err) },
+              payload: { phase: "beforeTool", message: msg },
+            });
+            ledger.recordHeartbeat({
+              workspaceId: resolved.workspaceId,
+              host: resolved.host,
+              faultsDelta: 1,
+              toolName: String(ctx?.toolName ?? ""),
+              sessionId: resolved.sessionId,
+              agentId: resolved.agentId,
+            });
+            ledger.recordIncident({
+              workspaceId: resolved.workspaceId,
+              sessionId: resolved.sessionId,
+              agentId: resolved.agentId,
+              host: resolved.host,
+              severity: "critical",
+              code: "INTERNAL_FAULT",
+              summary: `Guard beforeTool caught internal error and failed open: ${msg}`,
+              action: "Run 'aisanity doctor --json' and 'aisanity selftest' to inspect guard health.",
+              detail: { phase: "beforeTool", message: msg },
             });
           }
         } catch {
@@ -1412,6 +1513,14 @@ export function createEngine({ homeDir } = {}) {
           parentSessionId,
           parentAgentId,
           host,
+        });
+        ledger.recordHeartbeat({
+          workspaceId,
+          host,
+          callsDelta: 0,
+          toolName: String(ctx?.toolName ?? ""),
+          sessionId,
+          agentId,
         });
 
         const hasNonZeroExit =
@@ -1933,6 +2042,25 @@ export function createEngine({ homeDir } = {}) {
     recall({ workspaceCwd, cwd, query = "", limit = 12 } = {}) {
       const { workspaceId } = ledger.resolveWorkspace(workspaceCwd ?? cwd ?? process.cwd());
       return ledger.recallKnowledge({ workspaceId, query, limit });
+    },
+
+    getWatchSnapshot(ctx = {}) {
+      return computeWatchSnapshot(ledger, ctx);
+    },
+
+    listIncidents({ workspaceCwd, cwd, sessionId = null, limit = 20 } = {}) {
+      const { workspaceId } = ledger.resolveWorkspace(workspaceCwd ?? cwd ?? process.cwd());
+      return ledger.listIncidents({ workspaceId, sessionId, limit });
+    },
+
+    consumeObserverAlert(ctx = {}) {
+      try {
+        const { workspaceId, sessionId } = resolveCtx(ledger, ctx);
+        const inc = ledger.consumeUnsurfacedIncident({ workspaceId, sessionId });
+        return formatObserverAlertBlock(inc);
+      } catch {
+        return null;
+      }
     },
 
     handoffCheck(cwd) {

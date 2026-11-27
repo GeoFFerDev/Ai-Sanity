@@ -155,6 +155,17 @@ export function createOpenCodePlugin({ homeDir, workspaceCwd } = {}) {
         process.cwd();
       const engine = createEngine({ homeDir: resolveHomeDir(homeDir) });
       const pendingCalls = new Map();
+      const eventController = new AbortController();
+
+      const safeAppLog = (level, message, extra = {}) => {
+        try {
+          ctx?.app?.log?.({
+            body: { service: "ai-sanity-observer", level, message, extra },
+          });
+        } catch {
+          // Never break host execution on log failures.
+        }
+      };
 
       if (typeof ctx?.tool?.hook === "function") {
         await ctx.tool.hook("execute.before", (ev = {}, output) => {
@@ -172,6 +183,11 @@ export function createOpenCodePlugin({ homeDir, workspaceCwd } = {}) {
             });
           } catch (err) {
             if (callId) pendingCalls.delete(callId);
+            safeAppLog("warn", String(err?.message ?? err), {
+              sessionId: meta.sessionId,
+              agentId: meta.agentId,
+              toolName,
+            });
             throw err;
           }
         });
@@ -285,6 +301,7 @@ export function createOpenCodePlugin({ homeDir, workspaceCwd } = {}) {
               engine.buildKnowledgeCapsule(meta),
               engine.buildWorkingMemoryBlock(meta),
               engine.buildContextNudge(meta),
+              engine.consumeObserverAlert(meta),
             ].filter(Boolean);
             for (const text of blocks) {
               if (Array.isArray(ev?.system)) {
@@ -316,7 +333,55 @@ export function createOpenCodePlugin({ homeDir, workspaceCwd } = {}) {
         });
       }
 
-      return () => engine.close();
+      if (typeof ctx?.event?.subscribe === "function") {
+        void (async () => {
+          try {
+            for await (const event of ctx.event.subscribe({ signal: eventController.signal })) {
+              if (!event || typeof event !== "object") continue;
+              if (event.type === "session.idle") {
+                const info = event.data ?? event.properties ?? event.session ?? event;
+                const idleSession = String(info?.id ?? info?.sessionID ?? event.sessionID ?? "default");
+                const idleAgent = String(info?.agent ?? event.agent ?? "main");
+                const hc = engine.handoffCheck(baseCwd);
+                const subLeftUnverified = hc.unverifiedMutations.filter(
+                  (m) =>
+                    m.sessionId === idleSession &&
+                    m.agentId !== "main" &&
+                    m.agentId !== "build",
+                );
+                if (subLeftUnverified.length > 0) {
+                  engine.ledger.recordIncident({
+                    workspaceId: hc.workspaceId,
+                    sessionId: idleSession,
+                    agentId: idleAgent,
+                    host: "opencode",
+                    severity: "warn",
+                    code: "UNVERIFIED_SUBAGENT",
+                    summary: `Subagent '${idleAgent}' went idle leaving ${subLeftUnverified.length} unverified file mutation(s) (${subLeftUnverified.map((m) => m.relPath).slice(0, 3).join(", ")}).`,
+                    action: "Run 'aisanity handoff-check' and 'aisanity verify -- <test-cmd>' before accepting subagent output.",
+                    detail: { files: subLeftUnverified.map((m) => m.relPath) },
+                  });
+                  safeAppLog("warn", `Subagent ${idleAgent} left unverified mutations`, {
+                    sessionId: idleSession,
+                    files: subLeftUnverified.map((m) => m.relPath),
+                  });
+                }
+              }
+            }
+          } catch {
+            // Aborting subscription on unload is expected.
+          }
+        })();
+      }
+
+      return () => {
+        try {
+          eventController.abort();
+        } catch {
+          // Ignore abort errors.
+        }
+        engine.close();
+      };
     },
 
     async server(input = {}) {
@@ -324,6 +389,16 @@ export function createOpenCodePlugin({ homeDir, workspaceCwd } = {}) {
         workspaceCwd || input?.directory || input?.worktree || input?.cwd || process.cwd();
       const engine = createEngine({ homeDir: resolveHomeDir(homeDir) });
       const pendingCalls = new Map();
+
+      const safeAppLog = (level, message, extra = {}) => {
+        try {
+          input?.client?.app?.log?.({
+            body: { service: "ai-sanity-observer", level, message, extra },
+          });
+        } catch {
+          // Never break host execution on log failures.
+        }
+      };
 
       return {
         "tool.execute.before": (ev = {}, output) => {
@@ -341,6 +416,11 @@ export function createOpenCodePlugin({ homeDir, workspaceCwd } = {}) {
             });
           } catch (err) {
             if (callId) pendingCalls.delete(callId);
+            safeAppLog("warn", String(err?.message ?? err), {
+              sessionId: meta.sessionId,
+              agentId: meta.agentId,
+              toolName,
+            });
             throw err;
           }
         },
@@ -407,6 +487,7 @@ export function createOpenCodePlugin({ homeDir, workspaceCwd } = {}) {
               engine.buildKnowledgeCapsule(meta),
               engine.buildWorkingMemoryBlock(meta),
               engine.buildContextNudge(meta),
+              engine.consumeObserverAlert(meta),
             ].filter(Boolean);
             for (const text of blocks) {
               if (Array.isArray(output?.system)) {
