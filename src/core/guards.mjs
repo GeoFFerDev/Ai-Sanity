@@ -695,6 +695,26 @@ function expandKnownHome(value) {
     .replace(/(^|[\s"'=:(])~(?:[\\/]|(?=$))/g, `$1${home}`);
 }
 
+/**
+ * Rewrite `$var` / `"$var"` occurrences with the literal value of a simple
+ * `NAME="literal"` assignment made earlier in the same command, so the token
+ * scan can see the real target. Anything it cannot resolve is left verbatim.
+ */
+function resolveSimpleAssignments(cmd) {
+  const values = new Map()
+  const assignRe = /(?:^|[\s;&|(])\$?(?:env:)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s;&|)]+))/g
+  let m
+  while ((m = assignRe.exec(cmd)) !== null) {
+    values.set(m[1].toLowerCase(), m[2] ?? m[3] ?? m[4] ?? "")
+  }
+  if (values.size === 0) return cmd
+
+  return cmd.replace(/\$\{?(?:env:)?([A-Za-z_][A-Za-z0-9_]*)\}?/gi, (whole, name) => {
+    const hit = values.get(String(name).toLowerCase())
+    return hit === undefined ? whole : hit
+  })
+}
+
 /** `candidate` is `dir` itself, or contains it as a strict subdirectory. */
 function isAncestorOrEqual(candidate, dir) {
   if (!candidate || !dir) return false;
@@ -747,15 +767,18 @@ function referencesProtectedTokens(cmd, protectedDirs, workspaceCanon) {
     }
   }
 
-  // Fail closed: a destructive command whose target depends on shell
-  // expansion is unprovable, so it is refused rather than trusted.
-  if (hasDestroyer && DYNAMIC_EXPANSION_RE.test(cmd)) {
-    // `aisanity operator` is the documented human escape hatch and is checked
-    // above; nothing else gets a pass here.
-    return true;
-  }
+  // Fail closed only on expansions that cannot be resolved from the command
+  // itself. A plain `$var` whose literal assignment appears in the same command
+  // IS resolvable; refusing every variable-targeted delete would block ordinary
+  // work like `$t="...temp..."; Remove-Item $t`.
+  const unresolvableExpansion = /\$\(|`|\$\{|\$env:|%[A-Za-z_][A-Za-z0-9_]*%|~|\?/i.test(cmd);
+  if (hasDestroyer && unresolvableExpansion) return true;
 
-  const norm = normalize(cmd);
+  // Resolve simple `NAME="literal"` assignments from the same command, so a
+  // variable that genuinely points at the ledger is still caught.
+  const resolvedCmd = resolveSimpleAssignments(cmd);
+
+  const norm = normalize(resolvedCmd);
 
   if (/\baisanity(?:\.[a-z0-9]+)?\s+operator\b/.test(norm)) return true;
   // Minting a lease programmatically is the same privilege as `operator

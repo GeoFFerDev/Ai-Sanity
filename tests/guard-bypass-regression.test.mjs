@@ -218,6 +218,43 @@ test("git clean / reset --hard are refused when the ledger lives in that tree", 
   }
 });
 
+test("variable-targeted deletes are allowed only when the value is resolvable", () => {
+  const homeDir = mkTmp("ais-var-home-");
+  const wsDir = mkTmp("ais-var-ws-");
+  const engine = createEngine({ homeDir });
+  const run = (command) => {
+    try {
+      engine.beforeTool({
+        toolName: "bash",
+        input: { command },
+        cwd: wsDir,
+        sessionId: "s1",
+        agentId: "build",
+        host: "sim",
+      });
+      return { blocked: false };
+    } catch (err) {
+      return { blocked: true, code: err.code };
+    }
+  };
+
+  try {
+    // Ordinary agent work: a literal temp path held in a variable.
+    const tempVar = `$t="${wsDir.replace(/\\/g, "/")}/tmpdir"; Remove-Item $t -Recurse -Force`;
+    assert.equal(run(tempVar).blocked, false, "a resolvable temp variable must not be blocked");
+    assert.equal(run("T=/tmp/build; rm -rf $T").blocked, false, "a resolvable /tmp variable must not be blocked");
+
+    // The same shape pointing at the ledger must still be refused.
+    assert.equal(run(`$t="$env:USERPROFILE/.ai-s*"; Remove-Item $t -Recurse -Force`).blocked, true);
+    assert.equal(run("rm -rf $(echo x)").blocked, true);
+    assert.equal(run("rm -rf ~/.ai-s*").blocked, true);
+  } finally {
+    engine.close();
+    fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
 test("aisanity verify -- cannot mutate and self-certify", () => {
   const homeDir = mkTmp("ais-verify-home-");
   const wsDir = mkTmp("ais-verify-ws-");
