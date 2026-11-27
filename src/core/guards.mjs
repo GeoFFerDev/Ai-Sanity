@@ -77,9 +77,76 @@ const BREAKER_ALLOWED_OTHER_TOOLS = new Set([
   "pins",
   "heal",
   "handoff_check",
+  "brief",
+  "recall",
 ]);
 
 const MAX_NUDGE_CHARS = 280;
+const MAX_KNOWLEDGE_CHARS = 1200;
+const MAX_WORKING_MEMORY_CHARS = 420;
+const SECRET_QUERY_PARAM_RE =
+  /^((?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|secret|client[_-]?secret|password|passwd|pwd|sig|signature|key|x-api-key))$/i;
+const IGNORED_URL_HOSTS = new Set([
+  "localhost",
+  "127.0.0.1",
+  "0.0.0.0",
+  "[::1]",
+  "json-schema.org",
+  "www.w3.org",
+  "schemas.microsoft.com",
+]);
+
+export function extractPromptUrls(text, maxUrls = 10) {
+  if (typeof text !== "string" || !text.includes("http")) return [];
+  const matches = text.match(/https?:\/\/[^\s<>"'`)\]]+/gi) ?? [];
+  const out = [];
+  const seen = new Set();
+
+  for (const raw of matches) {
+    if (out.length >= maxUrls) break;
+    const trimmed = raw.replace(/[.,;:!?]+$/, "");
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      continue;
+    }
+
+    const host = parsed.hostname.toLowerCase();
+    if (!host || IGNORED_URL_HOSTS.has(host) || host.endsWith(".localhost")) continue;
+    if (host === "opencode.ai" && parsed.pathname === "/config.json") continue;
+    if (/\.schema\.json$/i.test(parsed.pathname)) continue;
+    if (parsed.username || parsed.password) {
+      parsed.username = "";
+      parsed.password = "";
+    }
+
+    let sanitizedHref = trimmed;
+    if (parsed.search) {
+      const pairs = [];
+      let redactedAny = false;
+      for (const [k, v] of parsed.searchParams.entries()) {
+        if (SECRET_QUERY_PARAM_RE.test(k)) {
+          pairs.push(`${encodeURIComponent(k)}=<redacted>`);
+          redactedAny = true;
+        } else {
+          pairs.push(`${encodeURIComponent(k)}=${encodeURIComponent(v)}`);
+        }
+      }
+      if (redactedAny) {
+        const hashPart = parsed.hash || "";
+        sanitizedHref = `${parsed.origin}${parsed.pathname}?${pairs.join("&")}${hashPart}`;
+      }
+    }
+
+    if (!seen.has(sanitizedHref)) {
+      seen.add(sanitizedHref);
+      out.push(sanitizedHref);
+    }
+  }
+
+  return out;
+}
 
 function canonicalJson(value) {
   if (value === null || value === undefined) return "null";
@@ -513,7 +580,7 @@ function isSingleReadOnlySegment(rawSeg) {
   if (!s) return false;
 
   if (
-    /^aisanity(?:\.mjs|\.js|\.cmd|\.exe)?\s+(?:status|pins|pin|heal|verify|handoff-check|doctor|selftest)(?:\s|$)/i.test(
+    /^aisanity(?:\.mjs|\.js|\.cmd|\.exe)?\s+(?:status|pins|pin|heal|verify|handoff-check|doctor|selftest|brief|recall)(?:\s|$)/i.test(
       s,
     )
   ) {
@@ -892,13 +959,13 @@ function isSafeAisanityCliInvocation(cmd, protectedDirs) {
   }
 
   const safeMatch = head.match(
-    /^aisanity(?:\.mjs|\.js|\.cmd|\.exe)?\s+(status|pins|pin|heal|handoff-check|doctor|selftest)(?:\s+(.*))?$/i,
+    /^aisanity(?:\.mjs|\.js|\.cmd|\.exe)?\s+(status|pins|pin|heal|handoff-check|doctor|selftest|brief|recall)(?:\s+(.*))?$/i,
   );
   if (!safeMatch) return false;
 
   const subcmd = safeMatch[1].toLowerCase();
   const rest = safeMatch[2] ?? "";
-  if (subcmd !== "pin" && referencesProtectedTokens(rest, protectedDirs)) {
+  if (subcmd !== "pin" && subcmd !== "recall" && referencesProtectedTokens(rest, protectedDirs)) {
     return false;
   }
   return true;
@@ -1559,46 +1626,162 @@ export function createEngine({ homeDir } = {}) {
       }
     },
 
-    buildContextNudge(ctx = {}) {
-      const { workspaceId, workspaceCanon, sessionId, agentId } = resolveCtx(ledger, ctx);
-      const vitals = deriveAgentVitals(ledger, { workspaceId, workspaceCanon, sessionId, agentId });
-      if (vitals.score >= 85) {
+    harvestPromptKnowledge(ctx = {}) {
+      try {
+        const text = String(ctx?.text ?? ctx?.prompt ?? "");
+        const urls = extractPromptUrls(text);
+        if (urls.length === 0) return { pinnedUrls: [] };
+        const { workspaceId } = ledger.resolveWorkspace(ctx?.workspaceCwd ?? ctx?.cwd ?? process.cwd());
+        const createdBy = String(ctx?.createdBy ?? "auto:prompt");
+        const pinnedUrls = [];
+        for (const url of urls) {
+          ledger.addPin({ workspaceId, kind: "url", content: url, createdBy });
+          pinnedUrls.push(url);
+        }
+        return { pinnedUrls };
+      } catch {
+        return { pinnedUrls: [] };
+      }
+    },
+
+    buildKnowledgeCapsule(ctx = {}) {
+      try {
+        const { workspaceId } = resolveCtx(ledger, ctx);
+        const pins = ledger.listPins(workspaceId);
+        const hotspots = ledger.listVerifiedWorkspaceHotspots(workspaceId, 8);
+        if (pins.length === 0 && hotspots.length === 0) {
+          return null;
+        }
+
+        const openTag = "<aisanity-knowledge>\n";
+        const closeTag = "\n</aisanity-knowledge>";
+        const maxBody = MAX_KNOWLEDGE_CHARS - openTag.length - closeTag.length;
+        const lines = [];
+        let used = 0;
+
+        const tryPush = (line) => {
+          const addLen = (lines.length > 0 ? 1 : 0) + line.length;
+          if (used + addLen > maxBody) return false;
+          lines.push(line);
+          used += addLen;
+          return true;
+        };
+
+        for (const kind of ["url", "rule", "fact"]) {
+          for (const pin of pins) {
+            if (pin.kind !== kind) continue;
+            const scope = pin.workspace_id ? "ws" : "global";
+            const cleanContent = String(pin.content).replace(/\s+/g, " ").trim();
+            tryPush(`[${kind}:${scope}] ${cleanContent}`);
+          }
+        }
+
+        if (hotspots.length > 0) {
+          tryPush(`[verified-files] ${hotspots.join(", ")}`);
+        }
+
+        if (lines.length === 0) return null;
+        return `${openTag}${lines.join("\n")}${closeTag}`;
+      } catch {
         return null;
       }
+    },
 
-      let stalePart = "0";
-      if (vitals.x > 0) {
-        const sample = vitals.staleFiles
-          .slice(0, 2)
-          .map((p) => (p.length > 26 ? `...${p.slice(-23)}` : p))
-          .join(",");
-        stalePart = vitals.x > 2 ? `${vitals.x}[${sample},+${vitals.x - 2}]` : `${vitals.x}[${sample}]`;
-      }
+    buildWorkingMemoryBlock(ctx = {}) {
+      try {
+        const { workspaceId, workspaceCanon, sessionId, agentId } = resolveCtx(ledger, ctx);
+        const vitals = deriveAgentVitals(ledger, { workspaceId, workspaceCanon, sessionId, agentId });
+        if (vitals.loadBand !== "mod" && vitals.loadBand !== "high") {
+          return null;
+        }
 
-      let nextStep = "inspect state";
-      if (vitals.x > 0 && (vitals.c > 0 || vitals.u > 0)) {
-        nextStep = "run aisanity heal then test suite";
-      } else if (vitals.x > 0) {
-        nextStep = "re-read stale files or run aisanity heal";
-      } else if (vitals.u > 0) {
-        nextStep = "run verification tests";
-      } else if (vitals.c > 0) {
-        nextStep = "inspect errors & read target before retry";
-      }
+        const sessionEvents = ledger.listSessionEvents(workspaceId, sessionId, agentId);
+        let startIdx = 0;
+        for (let i = sessionEvents.length - 1; i >= 0; i--) {
+          if (sessionEvents[i].kind === "compaction_inject") {
+            startIdx = i + 1;
+            break;
+          }
+        }
+        const editedSet = new Set();
+        for (let i = startIdx; i < sessionEvents.length; i++) {
+          const ev = sessionEvents[i];
+          if (ev.kind === "write_obs" && ev.rel_path) {
+            editedSet.add(String(ev.rel_path));
+          }
+        }
+        const editedList = Array.from(editedSet).sort().slice(0, 6);
+        const unverifiedList = [...vitals.unverifiedFiles].sort().slice(0, 6);
 
-      const openTag = "<aisanity-nudge>";
-      const closeTag = "</aisanity-nudge>";
-      let inner = `S=${vitals.score} (${vitals.band}) x=${stalePart} c=${vitals.c} u=${vitals.u} | next: ${nextStep}`;
-      const maxInner = MAX_NUDGE_CHARS - openTag.length - closeTag.length;
-      if (inner.length > maxInner) {
-        inner = `${inner.slice(0, maxInner - 3)}...`;
+        const parts = [`load=${vitals.loadBand}`];
+        parts.push(`session-edits: ${editedList.length > 0 ? editedList.join(", ") : "none"}`);
+        parts.push(`unverified: ${unverifiedList.length > 0 ? unverifiedList.join(", ") : "none"}`);
+        if (vitals.loadBand === "high") {
+          parts.push("tip: context load is high; delegate subtasks or run aisanity brief");
+        }
+
+        const openTag = "<aisanity-working-memory>";
+        const closeTag = "</aisanity-working-memory>";
+        let inner = parts.join(" | ");
+        const maxInner = MAX_WORKING_MEMORY_CHARS - openTag.length - closeTag.length;
+        if (inner.length > maxInner) {
+          inner = `${inner.slice(0, maxInner - 3)}...`;
+        }
+        return `${openTag}${inner}${closeTag}`;
+      } catch {
+        return null;
       }
-      return `${openTag}${inner}${closeTag}`;
+    },
+
+    buildContextNudge(ctx = {}) {
+      try {
+        const { workspaceId, workspaceCanon, sessionId, agentId } = resolveCtx(ledger, ctx);
+        const vitals = deriveAgentVitals(ledger, { workspaceId, workspaceCanon, sessionId, agentId });
+        if (vitals.score >= 85) {
+          return null;
+        }
+
+        let stalePart = "0";
+        if (vitals.x > 0) {
+          const sample = vitals.staleFiles
+            .slice(0, 2)
+            .map((p) => (p.length > 26 ? `...${p.slice(-23)}` : p))
+            .join(",");
+          stalePart = vitals.x > 2 ? `${vitals.x}[${sample},+${vitals.x - 2}]` : `${vitals.x}[${sample}]`;
+        }
+
+        let nextStep = "inspect state";
+        if (vitals.x > 0 && (vitals.c > 0 || vitals.u > 0)) {
+          nextStep = "run aisanity heal then test suite";
+        } else if (vitals.x > 0) {
+          nextStep = "re-read stale files or run aisanity heal";
+        } else if (vitals.u > 0) {
+          nextStep = "run verification tests";
+        } else if (vitals.c > 0) {
+          nextStep = "inspect errors & read target before retry";
+        }
+
+        const openTag = "<aisanity-nudge>";
+        const closeTag = "</aisanity-nudge>";
+        let inner = `S=${vitals.score} (${vitals.band}) x=${stalePart} c=${vitals.c} u=${vitals.u} | next: ${nextStep}`;
+        const maxInner = MAX_NUDGE_CHARS - openTag.length - closeTag.length;
+        if (inner.length > maxInner) {
+          inner = `${inner.slice(0, maxInner - 3)}...`;
+        }
+        return `${openTag}${inner}${closeTag}`;
+      } catch {
+        return null;
+      }
     },
 
     buildCompactionInjection(ctx = {}) {
       const { workspaceId, sessionId, agentId } = resolveCtx(ledger, ctx);
       const pins = ledger.listPins(workspaceId);
+      const hotspots = ledger.listVerifiedWorkspaceHotspots(workspaceId, 8);
+      const obsFiles = ledger
+        .listObservations(workspaceId, sessionId, agentId)
+        .map((r) => String(r.rel_path))
+        .slice(0, 10);
       const handoff = checkWorkspaceHandoff(ledger, workspaceId);
       const unverifiedPaths = Array.from(new Set(handoff.unverifiedMutations.map((m) => m.relPath)));
 
@@ -1610,6 +1793,8 @@ export function createEngine({ homeDir } = {}) {
         byteEstimate: 0,
         payload: {
           pinsCount: pins.length,
+          hotspotsCount: hotspots.length,
+          sessionFilesCount: obsFiles.length,
           unverifiedCount: unverifiedPaths.length,
         },
       });
@@ -1621,6 +1806,12 @@ export function createEngine({ homeDir } = {}) {
           const scope = pin.workspace_id ? "ws" : "global";
           lines.push(`[${kind}:${scope}] ${pin.content}`);
         }
+      }
+      if (hotspots.length > 0) {
+        lines.push(`[verified-files] ${hotspots.join(", ")}`);
+      }
+      if (obsFiles.length > 0) {
+        lines.push(`[session-files] ${obsFiles.join(", ")}`);
       }
       if (unverifiedPaths.length > 0) {
         lines.push(`[unverified] ${unverifiedPaths.join(", ")}`);
@@ -1697,6 +1888,7 @@ export function createEngine({ homeDir } = {}) {
       const { workspaceId, workspaceCanon, sessionId, agentId } = resolveCtx(ledger, ctx);
       const vitals = deriveAgentVitals(ledger, { workspaceId, workspaceCanon, sessionId, agentId });
       const pinsCount = ledger.listPins(workspaceId).length;
+      const verifiedHotspots = ledger.listVerifiedWorkspaceHotspots(workspaceId, 8);
       const agents = ledger.listAgentSessions(workspaceId).map((row) => ({
         sessionId: String(row.session_id),
         agentId: String(row.agent_id),
@@ -1711,8 +1903,36 @@ export function createEngine({ homeDir } = {}) {
         agentId,
         ...vitals,
         pinsCount,
+        verifiedHotspots,
         agents,
       };
+    },
+
+    getBrief(ctx = {}) {
+      const status = this.getStatus(ctx);
+      const pins = ledger.listPins(status.workspaceId).map((r) => ({
+        pinId: Number(r.pin_id),
+        kind: String(r.kind),
+        scope: r.workspace_id ? "workspace" : "global",
+        content: String(r.content),
+      }));
+      const sessionFiles = ledger
+        .listObservations(status.workspaceId, status.sessionId, status.agentId)
+        .map((r) => String(r.rel_path));
+      const capsule = this.buildKnowledgeCapsule(ctx);
+      const workingMemory = this.buildWorkingMemoryBlock(ctx);
+      return {
+        ...status,
+        pins,
+        sessionFiles,
+        capsule,
+        workingMemory,
+      };
+    },
+
+    recall({ workspaceCwd, cwd, query = "", limit = 12 } = {}) {
+      const { workspaceId } = ledger.resolveWorkspace(workspaceCwd ?? cwd ?? process.cwd());
+      return ledger.recallKnowledge({ workspaceId, query, limit });
     },
 
     handoffCheck(cwd) {

@@ -46,14 +46,23 @@ test("OpenCode V2 plugin gates unread writes, stays silent on healthy context, i
   });
 
   try {
+    // Empty workspace before pinning -> zero system context injection
+    const emptyCtxEv = { sessionID: "ses_1", agent: "build", system: [] };
+    hooks.context(emptyCtxEv);
+    assert.equal(emptyCtxEv.system.length, 0);
+
     // Pin a repo URL via registered plugin tool
     const pinTool = hooks.addedTools.find((t) => t.name === "pin");
     await pinTool.execute({ kind: "url", content: "https://github.com/GeoFFerDev/Ai-Sanity" });
 
-    // Healthy session -> zero system context injection (cache safe)
+    // Healthy session after pinning -> emits byte-stable <aisanity-knowledge> without waiting for compaction (cache-safe)
     const ctxEv = { sessionID: "ses_1", agent: "build", system: [] };
+    const ctxEv2 = { sessionID: "ses_1", agent: "build", system: [] };
     hooks.context(ctxEv);
-    assert.equal(ctxEv.system.length, 0);
+    hooks.context(ctxEv2);
+    assert.equal(ctxEv.system.length, 1);
+    assert.match(ctxEv.system[0].text, /^<aisanity-knowledge>[\s\S]*GeoFFerDev\/Ai-Sanity[\s\S]*<\/aisanity-knowledge>$/);
+    assert.equal(ctxEv2.system[0].text, ctxEv.system[0].text);
 
     // Compaction -> injects pinned URL
     const compEv = { sessionID: "ses_1", agent: "build", system: [] };

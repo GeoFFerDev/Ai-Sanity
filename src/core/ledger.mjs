@@ -416,6 +416,25 @@ export function openLedger({ homeDir } = {}) {
     "SELECT * FROM pins WHERE active = 1 AND workspace_id IS NULL ORDER BY pin_id ASC",
   );
   const stmtRemovePin = db.prepare("UPDATE pins SET active = 0 WHERE pin_id = ?");
+  const stmtLatestVerifySeq = db.prepare(
+    "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM events WHERE workspace_id = ? AND kind = 'verify_pass'",
+  );
+  const stmtVerifiedHotspots = db.prepare(`
+    SELECT e.rel_path, MAX(e.seq) AS last_seq
+      FROM events e
+      JOIN workspace_files wf
+        ON wf.workspace_id = e.workspace_id AND wf.rel_path = e.rel_path
+     WHERE e.workspace_id = ?
+       AND e.kind = 'write_obs'
+       AND e.seq <= ?
+       AND e.rel_path IS NOT NULL
+     GROUP BY e.rel_path
+     ORDER BY last_seq DESC, e.rel_path ASC
+     LIMIT ?
+  `);
+  const stmtListWorkspaceFiles = db.prepare(
+    "SELECT rel_path, size, line_count, updated_at FROM workspace_files WHERE workspace_id = ? ORDER BY updated_at DESC, rel_path ASC",
+  );
 
   const stmtSetLease = db.prepare(`
     INSERT INTO operator_leases (lease_id, unlocked_until_ms, reason)
@@ -804,6 +823,50 @@ export function openLedger({ homeDir } = {}) {
     removePin(pinId) {
       const res = stmtRemovePin.run(Number(pinId));
       return Number(res.changes) > 0;
+    },
+
+    listVerifiedWorkspaceHotspots(workspaceId, limit = 8) {
+      const maxRow = stmtLatestVerifySeq.get(String(workspaceId));
+      const maxSeq = maxRow ? Number(maxRow.max_seq) : 0;
+      if (maxSeq <= 0) return [];
+      const cap = Math.max(1, Math.min(32, Math.trunc(Number(limit) || 8)));
+      return stmtVerifiedHotspots.all(String(workspaceId), maxSeq, cap).map((r) => String(r.rel_path));
+    },
+
+    recallKnowledge({ workspaceId = null, query = "", limit = 12 } = {}) {
+      const needle = String(query ?? "").trim().toLowerCase();
+      const cap = Math.max(1, Math.min(50, Math.trunc(Number(limit) || 12)));
+      const allPins = workspaceId ? stmtListPinsForWs.all(String(workspaceId)) : stmtListGlobalPins.all();
+      const matchedPins = allPins
+        .filter(
+          (p) =>
+            !needle ||
+            String(p.content).toLowerCase().includes(needle) ||
+            String(p.kind).toLowerCase().includes(needle),
+        )
+        .slice(0, cap)
+        .map((p) => ({
+          pinId: Number(p.pin_id),
+          kind: String(p.kind),
+          scope: p.workspace_id ? "workspace" : "global",
+          content: String(p.content),
+        }));
+
+      const hotspots = workspaceId ? this.listVerifiedWorkspaceHotspots(workspaceId, 16) : [];
+      const matchedHotspots = hotspots.filter((rel) => !needle || rel.toLowerCase().includes(needle)).slice(0, cap);
+
+      const wsFiles = workspaceId ? stmtListWorkspaceFiles.all(String(workspaceId)) : [];
+      const matchedFiles = wsFiles
+        .map((r) => String(r.rel_path))
+        .filter((rel) => !needle || rel.toLowerCase().includes(needle))
+        .slice(0, cap);
+
+      return {
+        query: String(query ?? "").trim(),
+        pins: matchedPins,
+        verifiedHotspots: matchedHotspots,
+        files: matchedFiles,
+      };
     },
 
     setOperatorLease({ durationMs, reason = "operator unlock" }) {

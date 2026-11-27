@@ -6,12 +6,14 @@ import { createEngine } from "../core/guards.mjs";
 const MCP_TOOLS = Object.freeze([
   {
     name: "vitals",
-    description: "Get agent sanity score (S,x,c,u), load, and pins.",
+    description: "Get agent sanity score (S,x,c,u), pins, and optional recall.",
     inputSchema: {
       type: "object",
       properties: {
         sessionId: { type: "string" },
         agentId: { type: "string" },
+        query: { type: "string" },
+        brief: { type: "boolean" },
         cwd: { type: "string" },
       },
     },
@@ -112,7 +114,13 @@ export function handleMcpMessage(engine, msg, defaultCwd = process.cwd()) {
 
     try {
       if (toolName === "vitals") {
-        const st = engine.getStatus({ workspaceCwd: cwd, sessionId, agentId, host: "mcp" });
+        const base = args.brief
+          ? engine.getBrief({ workspaceCwd: cwd, sessionId, agentId, host: "mcp" })
+          : engine.getStatus({ workspaceCwd: cwd, sessionId, agentId, host: "mcp" });
+        const st =
+          typeof args.query === "string" && args.query.trim().length > 0
+            ? { ...base, recall: engine.recall({ workspaceCwd: cwd, query: args.query }) }
+            : base;
         return {
           jsonrpc: "2.0",
           id: msg.id,

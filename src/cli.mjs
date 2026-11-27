@@ -197,6 +197,8 @@ function formatHelp() {
     "",
     "Usage:",
     "  aisanity status [--json] [--session <id>] [--agent <id>]",
+    "  aisanity brief [--json] [--session <id>] [--agent <id>]",
+    "  aisanity recall [query...] [--json]",
     "  aisanity pin <url|rule|fact> <text...> [--global]",
     "  aisanity pins [--json]",
     "  aisanity unpin <id>",
@@ -325,6 +327,15 @@ export async function runCli(argv = [], io = {}) {
         const claudeSnippetPath = path.join(snippetRoot, "claude-settings.snippet.json");
         const claudeSnippet = {
           hooks: {
+            SessionStart: [
+              { matcher: "*", hooks: [{ type: "command", command: "aisanity hook claude" }] },
+            ],
+            SubagentStart: [
+              { matcher: "*", hooks: [{ type: "command", command: "aisanity hook claude" }] },
+            ],
+            UserPromptSubmit: [
+              { matcher: "*", hooks: [{ type: "command", command: "aisanity hook claude" }] },
+            ],
             PreToolUse: [
               { matcher: "*", hooks: [{ type: "command", command: "aisanity hook claude" }] },
             ],
@@ -346,6 +357,8 @@ export async function runCli(argv = [], io = {}) {
         const cursorSnippet = {
           version: 1,
           hooks: {
+            sessionStart: [{ command: "aisanity hook cursor" }],
+            beforeSubmitPrompt: [{ command: "aisanity hook cursor" }],
             beforeShellExecution: [{ command: "aisanity hook cursor" }],
             afterShellExecution: [{ command: "aisanity hook cursor" }],
             beforeFileEdit: [{ command: "aisanity hook cursor" }],
@@ -546,6 +559,50 @@ export async function runCli(argv = [], io = {}) {
           writeOut(
             `  Active agents (${st.agents.length}): ${st.agents.map((a) => `${a.sessionId}/${a.agentId}[${a.host}]`).join(", ")}\n`,
           );
+        }
+      }
+      return EXIT_CODES.OK;
+    }
+
+    if (cmd === "brief") {
+      const flags = parseFlags(rest);
+      const sessionId = flags.session || env?.AISANITY_SESSION || "default";
+      const agentId = flags.agent || env?.AISANITY_AGENT || "main";
+      const brief = engine.getBrief({ workspaceCwd: cwd, sessionId, agentId, host: "cli" });
+      if (flags.json) {
+        writeOut(`${JSON.stringify(brief, null, 2)}\n`);
+      } else {
+        writeOut(
+          `Ai-Sanity Brief | S=${brief.score}/100 (${brief.band}) | load=${brief.loadBand} | pins=${brief.pins.length} | verifiedFiles=${brief.verifiedHotspots.length}\n`,
+        );
+        if (brief.capsule) {
+          writeOut(`${brief.capsule}\n`);
+        }
+        if (brief.workingMemory) {
+          writeOut(`${brief.workingMemory}\n`);
+        }
+      }
+      return EXIT_CODES.OK;
+    }
+
+    if (cmd === "recall") {
+      const flags = parseFlags(rest);
+      const query = flags.positionals.join(" ").trim();
+      const res = engine.recall({ workspaceCwd: cwd, query });
+      if (flags.json) {
+        writeOut(`${JSON.stringify(res, null, 2)}\n`);
+      } else {
+        writeOut(
+          `Recall${res.query ? ` (${res.query})` : ""}: ${res.pins.length} pin(s), ${res.verifiedHotspots.length} verified hotspot(s), ${res.files.length} file(s)\n`,
+        );
+        for (const p of res.pins) {
+          writeOut(`  [${p.kind}:${p.scope}] ${p.content}\n`);
+        }
+        if (res.verifiedHotspots.length > 0) {
+          writeOut(`  [verified] ${res.verifiedHotspots.join(", ")}\n`);
+        }
+        if (res.files.length > 0) {
+          writeOut(`  [files] ${res.files.join(", ")}\n`);
         }
       }
       return EXIT_CODES.OK;

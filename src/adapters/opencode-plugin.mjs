@@ -20,23 +20,27 @@ function buildPluginTools(engine, defaultCwd) {
   return [
     {
       name: "vitals",
-      description: "Inspect current Ai-Sanity score (S, x, c, u), load band, and active pins.",
+      description:
+        "Inspect current Ai-Sanity score (S, x, c, u), load band, active pins, and optional knowledge recall.",
       parameters: {
         type: "object",
         properties: {
           sessionId: { type: "string" },
           agentId: { type: "string" },
+          query: { type: "string" },
+          brief: { type: "boolean" },
         },
       },
       async execute(input = {}, toolCtx = {}) {
         const { cwd, sessionId, agentId } = resolveToolCtx(input, toolCtx);
-        const status = engine.getStatus({
-          workspaceCwd: cwd,
-          sessionId,
-          agentId,
-          host: "opencode",
-        });
-        return { content: JSON.stringify(status) };
+        const base = input?.brief
+          ? engine.getBrief({ workspaceCwd: cwd, sessionId, agentId, host: "opencode" })
+          : engine.getStatus({ workspaceCwd: cwd, sessionId, agentId, host: "opencode" });
+        const payload =
+          typeof input?.query === "string" && input.query.trim().length > 0
+            ? { ...base, recall: engine.recall({ workspaceCwd: cwd, query: input.query }) }
+            : base;
+        return { content: JSON.stringify(payload) };
       },
     },
     {
@@ -257,14 +261,37 @@ export function createOpenCodePlugin({ homeDir, workspaceCwd } = {}) {
           }
         };
 
+        await safeHook("prompt", (ev = {}, output) => {
+          try {
+            const meta = extractEventMeta(ev, baseCwd);
+            const partsText = Array.isArray(output?.parts)
+              ? output.parts.map((p) => p?.text ?? "").join("\n")
+              : Array.isArray(ev?.parts)
+                ? ev.parts.map((p) => p?.text ?? "").join("\n")
+                : "";
+            const text = String(ev?.prompt?.text ?? ev?.text ?? partsText ?? "");
+            if (text) {
+              engine.harvestPromptKnowledge({ ...meta, text });
+            }
+          } catch {
+            // Fail-open on prompt harvesting.
+          }
+        });
+
         await safeHook("context", (ev = {}, output) => {
           try {
-            const nudge = engine.buildContextNudge(extractEventMeta(ev, baseCwd));
-            if (!nudge) return;
-            if (Array.isArray(ev?.system)) {
-              ev.system.push({ type: "text", text: nudge });
-            } else if (Array.isArray(output?.system)) {
-              output.system.push({ type: "text", text: nudge });
+            const meta = extractEventMeta(ev, baseCwd);
+            const blocks = [
+              engine.buildKnowledgeCapsule(meta),
+              engine.buildWorkingMemoryBlock(meta),
+              engine.buildContextNudge(meta),
+            ].filter(Boolean);
+            for (const text of blocks) {
+              if (Array.isArray(ev?.system)) {
+                ev.system.push({ type: "text", text });
+              } else if (Array.isArray(output?.system)) {
+                output.system.push({ type: "text", text });
+              }
             }
           } catch {
             // Fail-open on unexpected session context errors.
@@ -358,14 +385,35 @@ export function createOpenCodePlugin({ homeDir, workspaceCwd } = {}) {
           });
         },
 
+        "chat.message": (ev = {}, output) => {
+          try {
+            const meta = extractEventMeta(ev, baseCwd);
+            const partsText = Array.isArray(output?.parts)
+              ? output.parts.map((p) => p?.text ?? "").join("\n")
+              : "";
+            const text = String(output?.message?.text ?? partsText ?? "");
+            if (text) {
+              engine.harvestPromptKnowledge({ ...meta, text });
+            }
+          } catch {
+            // Fail-open.
+          }
+        },
+
         "experimental.chat.system.transform": (ev = {}, output) => {
           try {
-            const nudge = engine.buildContextNudge(extractEventMeta(ev, baseCwd));
-            if (!nudge) return;
-            if (Array.isArray(output?.system)) {
-              output.system.push(nudge);
-            } else if (Array.isArray(ev?.system)) {
-              ev.system.push(nudge);
+            const meta = extractEventMeta(ev, baseCwd);
+            const blocks = [
+              engine.buildKnowledgeCapsule(meta),
+              engine.buildWorkingMemoryBlock(meta),
+              engine.buildContextNudge(meta),
+            ].filter(Boolean);
+            for (const text of blocks) {
+              if (Array.isArray(output?.system)) {
+                output.system.push(text);
+              } else if (Array.isArray(ev?.system)) {
+                ev.system.push(text);
+              }
             }
           } catch {
             // Fail-open.

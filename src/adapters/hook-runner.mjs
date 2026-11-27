@@ -211,6 +211,42 @@ export function runJsonHook({ provider = "claude", stdinText = "", cwd, homeDir 
       return { exitCode: EXIT_CODES.OK, stdout: "", stderr: "" };
     }
 
+    // Session & subagent startup knowledge capsule injection (without compaction)
+    if (
+      evLower === "sessionstart" ||
+      evLower === "session_start" ||
+      evLower === "subagentstart" ||
+      evLower === "subagent_start"
+    ) {
+      engine.ledger.ensureAgentSession(baseCtx);
+      const capsule = engine.buildKnowledgeCapsule(baseCtx);
+      return { exitCode: EXIT_CODES.OK, stdout: capsule ? `${capsule}\n` : "", stderr: "" };
+    }
+
+    // User prompt URL harvesting + high-load/strained recall
+    if (
+      evLower === "userpromptsubmit" ||
+      evLower === "user_prompt_submit" ||
+      evLower === "beforesubmitprompt" ||
+      evLower === "before_submit_prompt"
+    ) {
+      const promptText = String(
+        payload.prompt ?? payload.user_prompt ?? payload.text ?? payload.message ?? "",
+      );
+      if (promptText) {
+        engine.harvestPromptKnowledge({ ...baseCtx, text: promptText });
+      }
+      const blocks = [
+        engine.buildWorkingMemoryBlock(baseCtx),
+        engine.buildContextNudge(baseCtx),
+      ].filter(Boolean);
+      return {
+        exitCode: EXIT_CODES.OK,
+        stdout: blocks.length > 0 ? `${blocks.join("\n")}\n` : "",
+        stderr: "",
+      };
+    }
+
     // Compaction anchor injection
     if (evLower === "precompact" || evLower === "pre_compact" || evLower === "compacting") {
       const anchors = engine.buildCompactionInjection(baseCtx);
