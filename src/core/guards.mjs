@@ -771,8 +771,25 @@ function referencesProtectedTokens(cmd, protectedDirs, workspaceCanon) {
   // itself. A plain `$var` whose literal assignment appears in the same command
   // IS resolvable; refusing every variable-targeted delete would block ordinary
   // work like `$t="...temp..."; Remove-Item $t`.
-  const unresolvableExpansion = /\$\(|`|\$\{|\$env:|%[A-Za-z_][A-Za-z0-9_]*%|~|\?/i.test(cmd);
-  if (hasDestroyer && unresolvableExpansion) return true;
+  //
+  // This must be judged PER SEGMENT: `$env:PATH=...; Remove-Item $t` is a
+  // resolvable temp delete, while `Remove-Item $env:TARGET` is not. Scanning
+  // the whole command made unrelated env assignments condemn every later verb.
+  const unresolvableExpansion = /\$\(|`|\$\{|\$env:|%[A-Za-z_][A-Za-z0-9_]*%|~|\?/i;
+  if (hasDestroyer) {
+    let segments = []
+    try {
+      segments = splitShellSegments(cmd)
+    } catch {
+      return true; // unparseable shells are refused, not trusted
+    }
+    for (const seg of segments) {
+      if (!DESTRUCTIVE_VERB_RE.test(seg) && !GIT_DESTRUCTIVE_RE.test(seg)) continue;
+      // The segment's own assignment is fine; a bare expansion as a target is not.
+      const target = seg.replace(/^\s*\$?(?:env:)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s*/, "")
+      if (unresolvableExpansion.test(target)) return true
+    }
+  }
 
   // Resolve simple `NAME="literal"` assignments from the same command, so a
   // variable that genuinely points at the ledger is still caught.
