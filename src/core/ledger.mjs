@@ -8,9 +8,9 @@ import { canonicalizePath } from "./digest.mjs";
 const GENESIS_PREV_HMAC = "0".repeat(64);
 
 const SCHEMA_SQL = `
+PRAGMA busy_timeout = 5000;
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
-PRAGMA busy_timeout = 5000;
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS workspaces (
@@ -124,11 +124,36 @@ function loadOrCreateSecretKey(nativeHome) {
     fs.writeFileSync(keyPath, generated, { mode: 0o600, flag: "wx" });
     return generated;
   } catch (err) {
-    if (err && err.code === "EEXIST") {
-      return fs.readFileSync(keyPath);
+    if (err && err.code !== "EEXIST") throw err;
+    const reread = fs.readFileSync(keyPath);
+    if (reread.length >= 32) {
+      return reread;
     }
-    fs.writeFileSync(keyPath, generated, { mode: 0o600 });
+  }
+
+  const tmpPath = path.join(
+    nativeHome,
+    `secret.key.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`,
+  );
+  try {
+    fs.writeFileSync(tmpPath, generated, { mode: 0o600 });
+    fs.renameSync(tmpPath, keyPath);
     return generated;
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore cleanup errors.
+    }
+    try {
+      const afterRace = fs.readFileSync(keyPath);
+      if (afterRace.length >= 32) {
+        return afterRace;
+      }
+    } catch {
+      // Fall through to rethrow original error.
+    }
+    throw err;
   }
 }
 

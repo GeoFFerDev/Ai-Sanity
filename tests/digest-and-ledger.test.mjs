@@ -185,3 +185,47 @@ test("Covers missing-file digest, camelCase cache hits, file cache, pins, operat
     fs.rmSync(wsDir, { recursive: true, force: true });
   }
 });
+
+test("openLedger atomically replaces truncated (<32 byte) secret.key and configures busy_timeout + WAL", () => {
+  const homeDir = mkTmp("aisanity-trunc-key-");
+  const wsDir = mkTmp("aisanity-trunc-ws-");
+  const keyPath = path.join(homeDir, "secret.key");
+  try {
+    const truncatedBytes = Buffer.from("short");
+    fs.writeFileSync(keyPath, truncatedBytes, { mode: 0o600 });
+    assert.equal(fs.readFileSync(keyPath).length, 5);
+
+    const ledger = openLedger({ homeDir });
+    try {
+      const healedKey = fs.readFileSync(keyPath);
+      assert.equal(healedKey.length, 32);
+      assert.notDeepEqual(healedKey, truncatedBytes);
+
+      const leftovers = fs.readdirSync(homeDir).filter((name) => name.startsWith("secret.key.tmp"));
+      assert.deepEqual(leftovers, []);
+
+      const busyRow = ledger.db.prepare("PRAGMA busy_timeout").get();
+      assert.equal(Number(Object.values(busyRow)[0]), 5000);
+      const journalRow = ledger.db.prepare("PRAGMA journal_mode").get();
+      assert.equal(String(Object.values(journalRow)[0]).toLowerCase(), "wal");
+
+      const { workspaceId } = ledger.resolveWorkspace(wsDir);
+      ledger.ensureAgentSession({ workspaceId, sessionId: "s_trunc", agentId: "main" });
+      ledger.appendEvent({ workspaceId, sessionId: "s_trunc", agentId: "main", kind: "session_start" });
+      assert.deepEqual(ledger.verifyChain(), { ok: true, count: 1 });
+    } finally {
+      ledger.close();
+    }
+
+    // Reopening must preserve the healed 32-byte key and validate existing HMAC chain
+    const ledger2 = openLedger({ homeDir });
+    try {
+      assert.deepEqual(ledger2.verifyChain(), { ok: true, count: 1 });
+    } finally {
+      ledger2.close();
+    }
+  } finally {
+    fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
