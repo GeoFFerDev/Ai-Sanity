@@ -155,8 +155,11 @@ export function runSelfTest() {
     const hcDirty = engine.handoffCheck(wsRenamed);
     check(hcDirty.ok === false && hcDirty.unverifiedMutations[0]?.agentId === "worker", "subagent handoffCheck quarantine");
 
+    // Re-sync f1 via read before testing REPEAT_CALL_BLOCK while S >= 70, then trigger SANITY_BREAKER (< 70)
+    engine.beforeTool({ ...parent, toolName: "read", input: { path: f1 } });
+    engine.afterTool({ ...parent, toolName: "read", input: { path: f1 }, status: "completed" });
+
     // 7. REPEAT_CALL_BLOCK (3rd identical failing call) + SANITY_BREAKER (< 70) + recovery
-    fs.writeFileSync(f2, "export const b = 99;\n");
     for (let i = 0; i < 2; i++) {
       engine.beforeTool({ ...parent, toolName: "bash", input: { command: "broken-cmd --flag" } });
       engine.afterTool({ ...parent, toolName: "bash", input: { command: "broken-cmd --flag" }, status: "error", errorText: "exit 1" });
@@ -167,11 +170,18 @@ export function runSelfTest() {
       "REPEAT_CALL_BLOCK",
     );
 
+    fs.writeFileSync(f1, "export const a = 99;\n");
+    fs.writeFileSync(f2, "export const b = 99;\n");
     check(engine.getStatus(parent).score < 70, "score dropped into CRITICAL (<70)");
     checkGate(
       () => engine.beforeTool({ ...parent, toolName: "write", input: { path: path.join(wsRenamed, "new.js"), content: "1" } }),
       GATE_CODES.SANITY_BREAKER,
-      "SANITY_BREAKER",
+      "SANITY_BREAKER file write",
+    );
+    checkGate(
+      () => engine.beforeTool({ ...parent, toolName: "bash", input: { command: "node scripts/mutate.mjs" } }),
+      GATE_CODES.SANITY_BREAKER,
+      "SANITY_BREAKER non-recovery script",
     );
 
     engine.healAgent(parent);

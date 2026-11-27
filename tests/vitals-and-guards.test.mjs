@@ -84,6 +84,10 @@ test("Call-level guards enforce UNREAD_WRITE, STALE_READ, new-file allow, PROTEC
       (err) => err instanceof SanityGateError && err.code === GATE_CODES.STALE_READ,
     );
 
+    // Re-read existingFile to clear staleness before testing repeat failing shell calls
+    engine.beforeTool({ ...base, toolName: "read", input: { path: existingFile } });
+    engine.afterTool({ ...base, toolName: "read", input: { path: existingFile }, status: "completed" });
+
     // 5. Repeat identical failing shell call -> call #3 blocked with REPEAT_CALL_BLOCK
     for (let i = 0; i < 2; i++) {
       engine.beforeTool({ ...base, toolName: "bash", input: { command: "false-cmd --bad" } });
@@ -119,6 +123,12 @@ test("Subagent quarantine, SANITY_BREAKER (<70), and heal + verify restore S to 
       engine.afterTool({ ...parent, toolName: "read", input: { path: f }, status: "completed" });
     }
 
+    // 2 shell errors on parent while S >= 70, followed by subagent + external file drift -> x=2 (19.46) + c=2 (26.67) => S = 54 (<70 CRITICAL)
+    for (let i = 0; i < 2; i++) {
+      engine.beforeTool({ ...parent, toolName: "bash", input: { command: `bad-${i}` } });
+      engine.afterTool({ ...parent, toolName: "bash", input: { command: `bad-${i}` }, status: "error", errorText: "failed" });
+    }
+
     // Subagent reads and mutates f1 without verifying -> handoffCheck flags unverified subagent mutation
     engine.beforeTool({ ...sub, toolName: "read", input: { path: f1 } });
     engine.afterTool({ ...sub, toolName: "read", input: { path: f1 }, status: "completed" });
@@ -130,12 +140,7 @@ test("Subagent quarantine, SANITY_BREAKER (<70), and heal + verify restore S to 
     assert.equal(hc1.ok, false);
     assert.equal(hc1.unverifiedMutations[0].agentId, "maker");
 
-    // External edit to f2 + 2 shell errors on parent -> x=2 (19.46) + c=2 (26.67) => S = 54 (<70 CRITICAL)
     fs.writeFileSync(f2, "b_ext\n");
-    for (let i = 0; i < 2; i++) {
-      engine.beforeTool({ ...parent, toolName: "bash", input: { command: `bad-${i}` } });
-      engine.afterTool({ ...parent, toolName: "bash", input: { command: `bad-${i}` }, status: "error", errorText: "failed" });
-    }
 
     const stLow = engine.getStatus(parent);
     assert.ok(stLow.score < 70, `expected <70, got ${stLow.score}`);
@@ -297,9 +302,9 @@ test("Covers tool normalization, command classifiers, nudges, compaction anchors
     const nudge = engine.buildContextNudge(ctx);
     assert.ok(typeof nudge === "string" && nudge.startsWith("<aisanity-nudge>") && nudge.length <= 280);
 
-    // Push into CRITICAL (<70) and verify shell mutations (rm / git reset) are blocked by SANITY_BREAKER
-    engine.beforeTool({ ...ctx, toolName: "bash", input: { command: "fail-two" } });
-    engine.afterTool({ ...ctx, toolName: "bash", input: { command: "fail-two" }, status: "error", errorText: "err" });
+    // Push into CRITICAL (<70) via failing verification command and verify arbitrary scripts are blocked by SANITY_BREAKER
+    engine.beforeTool({ ...ctx, toolName: "bash", input: { command: "pytest -k broken" } });
+    engine.afterTool({ ...ctx, toolName: "bash", input: { command: "pytest -k broken" }, status: "error", exitCode: 1 });
     assert.ok(engine.getStatus(ctx).score < 70);
     assert.throws(
       () => engine.beforeTool({ ...ctx, toolName: "bash", input: { command: "rm -rf src" } }),
@@ -323,6 +328,260 @@ test("Covers tool normalization, command classifiers, nudges, compaction anchors
       () => engine.beforeTool({ ...ctx, toolName: "bash", input: { command: "echo hi" } }),
       (err) => err instanceof SanityGateError && err.code === GATE_CODES.TAMPERED,
     );
+  } finally {
+    engine.close();
+    fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test("Fix Round 1: blocks single-&/subshell/wrapper shell bypasses, enforces allowlist SANITY_BREAKER, guards multi-file patch/multiedit, and protects opencode.json", () => {
+  // 1. Single `&`, `( ... )` subshells, `env`/`command`/`nohup` wrappers, and strict recovery allowlist
+  assert.equal(isVerificationCommand("node --test & rm -rf src"), false);
+  assert.equal(isVerificationCommand("(node --test)"), false);
+  assert.equal(isVerificationCommand("env node --test"), false);
+  assert.equal(isVerificationCommand("command node --test"), false);
+  assert.equal(isVerificationCommand("nohup node --test"), false);
+  assert.equal(isVerificationCommand("node scripts/mutate.mjs --test"), false);
+  assert.equal(isVerificationCommand("node --test 2>&1"), true);
+
+  assert.equal(isRecoveryShellCommand("node scripts/mutate.mjs"), false);
+  assert.equal(isRecoveryShellCommand("npm run build"), false);
+  assert.equal(isRecoveryShellCommand("ls & rm -rf src"), false);
+  assert.equal(isRecoveryShellCommand("(git status)"), false);
+  assert.equal(isRecoveryShellCommand("nohup git status"), false);
+  assert.equal(isRecoveryShellCommand("env git status"), false);
+  assert.equal(isRecoveryShellCommand("ls -la"), true);
+  assert.equal(isRecoveryShellCommand("git status"), true);
+  assert.equal(isRecoveryShellCommand("git branch --show-current"), true);
+  assert.equal(isRecoveryShellCommand("git branch feature-x"), false);
+  assert.equal(isRecoveryShellCommand("find src -name '*.mjs'"), true);
+  assert.equal(isRecoveryShellCommand("find src -delete"), false);
+
+  const homeDir = mkTmp("aisanity-r1-home-");
+  const wsDir = mkTmp("aisanity-r1-ws-");
+  const fRead = path.join(wsDir, "read-ok.js");
+  const fUnread = path.join(wsDir, "unread.js");
+  fs.writeFileSync(fRead, "export const a = 1;\n");
+  fs.writeFileSync(fUnread, "export const b = 1;\n");
+
+  const engine = createEngine({ homeDir });
+  try {
+    const ctx = { workspaceCwd: wsDir, sessionId: "s_r1", agentId: "build", host: "opencode" };
+
+    // Read fRead only (leave fUnread unread)
+    engine.beforeTool({ ...ctx, toolName: "read", input: { path: fRead } });
+    engine.afterTool({ ...ctx, toolName: "read", input: { path: fRead }, status: "completed" });
+
+    // Single-& background chain and subshell bypasses on PROTECTED_PATH
+    assert.throws(
+      () => engine.beforeTool({ ...ctx, toolName: "bash", input: { command: `aisanity status & rm -rf "${homeDir}"` } }),
+      (err) => err instanceof SanityGateError && err.code === GATE_CODES.PROTECTED_PATH,
+    );
+    assert.throws(
+      () => engine.beforeTool({ ...ctx, toolName: "bash", input: { command: `(aisanity status; rm -rf "${homeDir}")` } }),
+      (err) => err instanceof SanityGateError && err.code === GATE_CODES.PROTECTED_PATH,
+    );
+
+    // 3. Protected-path alignment for opencode.json, opencode.jsonc, and opencode/plugins/ai-sanity (file + shell)
+    for (const relProtected of ["opencode.json", "opencode.jsonc", ".opencode/plugins/ai-sanity.js"]) {
+      assert.throws(
+        () => engine.beforeTool({ ...ctx, toolName: "write", input: { path: path.join(wsDir, relProtected), content: "{}" } }),
+        (err) => err instanceof SanityGateError && err.code === GATE_CODES.PROTECTED_PATH,
+      );
+    }
+    for (const cmdProtected of [
+      "cat > opencode.json",
+      "rm opencode.jsonc",
+      "rm -f .opencode/plugins/ai-sanity.js",
+      "rm -f opencode/plugins/ai-sanity.js",
+    ]) {
+      assert.throws(
+        () => engine.beforeTool({ ...ctx, toolName: "bash", input: { command: cmdProtected } }),
+        (err) => err instanceof SanityGateError && err.code === GATE_CODES.PROTECTED_PATH,
+      );
+    }
+
+    // 2. Multi-file apply_patch / unified diff / multiedit checks across ALL targets
+    // 2a. 2nd target in apply_patch hits PROTECTED_PATH
+    assert.throws(
+      () =>
+        engine.beforeTool({
+          ...ctx,
+          toolName: "apply_patch",
+          input: {
+            patchText: [
+              "*** Begin Patch",
+              "*** Update File: read-ok.js",
+              "@@",
+              "-export const a = 1;",
+              "+export const a = 2;",
+              "*** Update File: opencode.json",
+              "@@",
+              "+{}",
+              "*** End Patch",
+            ].join("\n"),
+          },
+        }),
+      (err) => err instanceof SanityGateError && err.code === GATE_CODES.PROTECTED_PATH,
+    );
+
+    // 2b. 2nd target in apply_patch hits UNREAD_WRITE (both Update File and Add File on existing unread file)
+    assert.throws(
+      () =>
+        engine.beforeTool({
+          ...ctx,
+          toolName: "apply_patch",
+          input: {
+            patchText: [
+              "*** Begin Patch",
+              "*** Update File: read-ok.js",
+              "@@",
+              "-export const a = 1;",
+              "+export const a = 2;",
+              "*** Update File: unread.js",
+              "@@",
+              "-export const b = 1;",
+              "+export const b = 2;",
+              "*** End Patch",
+            ].join("\n"),
+          },
+        }),
+      (err) => err instanceof SanityGateError && err.code === GATE_CODES.UNREAD_WRITE,
+    );
+    assert.throws(
+      () =>
+        engine.beforeTool({
+          ...ctx,
+          toolName: "apply_patch",
+          input: {
+            patchText: [
+              "*** Begin Patch",
+              "*** Add File: unread.js",
+              "+export const overwrite = true;",
+              "*** End Patch",
+            ].join("\n"),
+          },
+        }),
+      (err) => err instanceof SanityGateError && err.code === GATE_CODES.UNREAD_WRITE,
+    );
+
+    // 2c. Unified diff +++ b/... 2nd target hits UNREAD_WRITE, and missing target hits FILE_MISSING
+    assert.throws(
+      () =>
+        engine.beforeTool({
+          ...ctx,
+          toolName: "patch",
+          input: {
+            patch: [
+              "--- a/read-ok.js",
+              "+++ b/read-ok.js",
+              "@@ -1 +1 @@",
+              "-export const a = 1;",
+              "+export const a = 2;",
+              "--- a/unread.js",
+              "+++ b/unread.js",
+              "@@ -1 +1 @@",
+              "-export const b = 1;",
+              "+export const b = 2;",
+            ].join("\n"),
+          },
+        }),
+      (err) => err instanceof SanityGateError && err.code === GATE_CODES.UNREAD_WRITE,
+    );
+    assert.throws(
+      () =>
+        engine.beforeTool({
+          ...ctx,
+          toolName: "patch",
+          input: {
+            patch: [
+              "--- a/read-ok.js",
+              "+++ b/read-ok.js",
+              "@@ -1 +1 @@",
+              "-export const a = 1;",
+              "+export const a = 2;",
+              "--- a/no-such.js",
+              "+++ b/no-such.js",
+              "@@ -1 +1 @@",
+              "-x",
+              "+y",
+            ].join("\n"),
+          },
+        }),
+      (err) => err instanceof SanityGateError && err.code === GATE_CODES.FILE_MISSING,
+    );
+
+    // 2d. multiedit edits[] checks 2nd target for UNREAD_WRITE
+    assert.throws(
+      () =>
+        engine.beforeTool({
+          ...ctx,
+          toolName: "multiedit",
+          input: {
+            edits: [
+              { path: fRead, oldString: "1", newString: "2" },
+              { path: fUnread, oldString: "1", newString: "2" },
+            ],
+          },
+        }),
+      (err) => err instanceof SanityGateError && err.code === GATE_CODES.UNREAD_WRITE,
+    );
+
+    // Read fUnread, then run multi-file apply_patch (Update + Add + Move to) and verify afterTool syncs all mutated files
+    engine.beforeTool({ ...ctx, toolName: "read", input: { path: fUnread } });
+    engine.afterTool({ ...ctx, toolName: "read", input: { path: fUnread }, status: "completed" });
+
+    const fAdded = path.join(wsDir, "brand-new.js");
+    const fMoved = path.join(wsDir, "moved-unread.js");
+    const validPatch = [
+      "*** Begin Patch",
+      "*** Update File: read-ok.js",
+      "@@",
+      "-export const a = 1;",
+      "+export const a = 10;",
+      "*** Add File: brand-new.js",
+      "+export const created = true;",
+      "*** Update File: unread.js",
+      "*** Move to: moved-unread.js",
+      "@@",
+      "-export const b = 1;",
+      "+export const b = 20;",
+      "*** End Patch",
+    ].join("\n");
+
+    engine.beforeTool({ ...ctx, toolName: "apply_patch", input: { patchText: validPatch } });
+    fs.writeFileSync(fRead, "export const a = 10;\n");
+    fs.writeFileSync(fAdded, "export const created = true;\n");
+    fs.rmSync(fUnread);
+    fs.writeFileSync(fMoved, "export const b = 20;\n");
+    engine.afterTool({ ...ctx, toolName: "apply_patch", input: { patchText: validPatch }, status: "completed" });
+
+    const stAfterPatch = engine.getStatus(ctx);
+    assert.equal(stAfterPatch.u, 4);
+    assert.equal(stAfterPatch.x, 0);
+    // Subsequent edits to newly added & moved files succeed because afterTool recorded their observations
+    engine.beforeTool({ ...ctx, toolName: "edit", input: { path: fAdded, oldString: "true", newString: "false" } });
+    engine.beforeTool({ ...ctx, toolName: "edit", input: { path: fMoved, oldString: "20", newString: "30" } });
+
+    // Push S < 70 and verify arbitrary scripts (`node scripts/mutate.mjs`, `npm run build`) hit SANITY_BREAKER
+    fs.writeFileSync(fRead, "external_1\n");
+    fs.writeFileSync(fAdded, "external_2\n");
+    engine.beforeTool({ ...ctx, toolName: "bash", input: { command: "node --test" } });
+    engine.afterTool({ ...ctx, toolName: "bash", input: { command: "node --test" }, status: "error", exitCode: 1 });
+    assert.ok(engine.getStatus(ctx).score < 70);
+
+    assert.throws(
+      () => engine.beforeTool({ ...ctx, toolName: "bash", input: { command: "node scripts/mutate.mjs" } }),
+      (err) => err instanceof SanityGateError && err.code === GATE_CODES.SANITY_BREAKER,
+    );
+    assert.throws(
+      () => engine.beforeTool({ ...ctx, toolName: "bash", input: { command: "npm run build" } }),
+      (err) => err instanceof SanityGateError && err.code === GATE_CODES.SANITY_BREAKER,
+    );
+    // Recovery / diagnostic commands still allowed under SANITY_BREAKER
+    engine.beforeTool({ ...ctx, toolName: "bash", input: { command: "git status" } });
+    engine.beforeTool({ ...ctx, toolName: "bash", input: { command: "node --test" } });
   } finally {
     engine.close();
     fs.rmSync(homeDir, { recursive: true, force: true });

@@ -117,10 +117,116 @@ function unwrapInputEnvelope(rawInput) {
   return rawInput;
 }
 
-function extractPatchTarget(patchText) {
-  if (typeof patchText !== "string") return null;
-  const match = patchText.match(/^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+)$/m);
-  return match ? match[1].trim() : null;
+function cleanUnifiedDiffPath(raw) {
+  let s = String(raw ?? "").replace(/\t.*$/, "").trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    s = s.slice(1, -1);
+  }
+  if (!s) return null;
+  if (s === "/dev/null" || s === "dev/null") return "/dev/null";
+  const abMatch = s.match(/^[ab]\/(.+)$/);
+  return abMatch ? abMatch[1] : s;
+}
+
+function extractPatchTargets(patchText) {
+  if (typeof patchText !== "string" || !patchText) return [];
+  const lines = patchText.split(/\r?\n/);
+  const targets = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+
+    const v4a = line.match(/^\*\*\*\s+(Update|Add|Delete)\s+File:\s*(.+)$/);
+    if (v4a) {
+      const action = v4a[1];
+      const filePath = v4a[2].trim();
+      if (filePath) {
+        targets.push({ pathArg: filePath, op: action === "Add" ? "write" : "edit" });
+      }
+      continue;
+    }
+
+    const moveTo = line.match(/^\*\*\*\s+Move\s+to:\s*(.+)$/);
+    if (moveTo) {
+      const destPath = moveTo[1].trim();
+      if (destPath) {
+        targets.push({ pathArg: destPath, op: "write" });
+      }
+      continue;
+    }
+
+    const minusMatch = line.match(/^---\s+(.+)$/);
+    const nextLine = lines[i + 1] ?? "";
+    const plusMatch = minusMatch ? nextLine.match(/^\+\+\+\s+(.+)$/) : null;
+    if (minusMatch && plusMatch) {
+      const oldPath = cleanUnifiedDiffPath(minusMatch[1]);
+      const newPath = cleanUnifiedDiffPath(plusMatch[1]);
+      if (oldPath === "/dev/null" && newPath && newPath !== "/dev/null") {
+        targets.push({ pathArg: newPath, op: "write" });
+      } else if (newPath === "/dev/null" && oldPath && oldPath !== "/dev/null") {
+        targets.push({ pathArg: oldPath, op: "edit" });
+      } else if (oldPath && newPath && oldPath !== "/dev/null" && newPath !== "/dev/null") {
+        if (oldPath === newPath) {
+          targets.push({ pathArg: newPath, op: "edit" });
+        } else {
+          targets.push({ pathArg: oldPath, op: "edit" });
+          targets.push({ pathArg: newPath, op: "write" });
+        }
+      }
+      i += 1;
+    }
+  }
+
+  return targets;
+}
+
+function extractMutationTargets(kind, rawInput) {
+  if (kind !== "write" && kind !== "edit") return [];
+  const unwrapped = unwrapInputEnvelope(rawInput);
+  const byKey = new Map();
+
+  const addTarget = (rawP, op) => {
+    if (rawP === null || rawP === undefined) return;
+    const trimmed = String(rawP).trim();
+    if (!trimmed) return;
+    const key = trimmed.replace(/\\/g, "/");
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, { pathArg: trimmed, op });
+    } else if (op === "edit" && existing.op !== "edit") {
+      byKey.set(key, { pathArg: existing.pathArg, op: "edit" });
+    }
+  };
+
+  const explicitPath =
+    unwrapped.path ??
+    unwrapped.filePath ??
+    unwrapped.file_path ??
+    unwrapped.target_file ??
+    unwrapped.notebook_path ??
+    null;
+  if (explicitPath !== null && explicitPath !== undefined) {
+    addTarget(explicitPath, kind);
+  }
+
+  if (Array.isArray(unwrapped.edits)) {
+    for (const item of unwrapped.edits) {
+      if (!item || typeof item !== "object") continue;
+      const itemPath = item.path ?? item.filePath ?? item.file_path ?? item.target_file ?? null;
+      const itemOp = item.op === "create" || item.op === "write" ? "write" : kind;
+      addTarget(itemPath, itemOp);
+    }
+  }
+
+  const patchSource =
+    unwrapped.patchText ??
+    unwrapped.patch ??
+    (typeof unwrapped.diff === "string" ? unwrapped.diff : null);
+  for (const pt of extractPatchTargets(patchSource)) {
+    addTarget(pt.pathArg, pt.op);
+  }
+
+  return Array.from(byKey.values());
 }
 
 export function normalizeToolTarget(toolName, rawInput) {
@@ -148,8 +254,9 @@ export function normalizeToolTarget(toolName, rawInput) {
     unwrapped.notebook_path ??
     null;
 
-  if (rawPath == null && kind === "edit") {
-    rawPath = extractPatchTarget(unwrapped.patchText ?? unwrapped.patch);
+  if (rawPath == null && (kind === "edit" || kind === "write")) {
+    const extracted = extractMutationTargets(kind, unwrapped);
+    rawPath = extracted[0]?.pathArg ?? null;
   }
 
   const pathArg =
@@ -188,15 +295,19 @@ export function normalizeToolTarget(toolName, rawInput) {
   };
 }
 
+function stripSafeFdRedirects(cmd) {
+  return cmd
+    .replace(/\b[12]?>&[12]\b/g, " ")
+    .replace(/(?:&|[12])?>\s*(?:\/dev\/null|\$null)\b/gi, " ");
+}
+
 function hasUnsafeShellRedirectsOrSubshells(cmd) {
   let inSingle = false;
   let inDouble = false;
-  const strippedSafeRedirects = cmd
-    .replace(/\b[12]?>&[12]\b/g, " ")
-    .replace(/(?:&|[12])?>\s*(?:\/dev\/null|\$null)\b/gi, " ");
+  const stripped = stripSafeFdRedirects(cmd);
 
-  for (let i = 0; i < strippedSafeRedirects.length; i++) {
-    const ch = strippedSafeRedirects[i];
+  for (let i = 0; i < stripped.length; i++) {
+    const ch = stripped[i];
     if (ch === "\\" && !inSingle) {
       i += 1;
       continue;
@@ -211,10 +322,11 @@ function hasUnsafeShellRedirectsOrSubshells(cmd) {
     }
     if (!inSingle) {
       if (ch === "`") return true;
-      if (ch === "$" && strippedSafeRedirects[i + 1] === "(") return true;
+      if (ch === "$" && stripped[i + 1] === "(") return true;
     }
-    if (!inSingle && !inDouble && ch === ">") {
-      return true;
+    if (!inSingle && !inDouble) {
+      if (ch === "(" || ch === ")") return true;
+      if (ch === ">") return true;
     }
   }
   return false;
@@ -225,11 +337,12 @@ function splitShellSegments(cmd) {
   let cur = "";
   let inSingle = false;
   let inDouble = false;
+  const stripped = stripSafeFdRedirects(cmd);
 
-  for (let i = 0; i < cmd.length; i++) {
-    const ch = cmd[i];
+  for (let i = 0; i < stripped.length; i++) {
+    const ch = stripped[i];
     if (ch === "\\" && !inSingle) {
-      cur += ch + (cmd[i + 1] ?? "");
+      cur += ch + (stripped[i + 1] ?? "");
       i += 1;
       continue;
     }
@@ -249,13 +362,13 @@ function splitShellSegments(cmd) {
         cur = "";
         continue;
       }
-      if ((ch === "&" && cmd[i + 1] === "&") || (ch === "|" && cmd[i + 1] === "|")) {
+      if ((ch === "&" && stripped[i + 1] === "&") || (ch === "|" && stripped[i + 1] === "|")) {
         if (cur.trim()) segments.push(cur.trim());
         cur = "";
         i += 1;
         continue;
       }
-      if (ch === "|") {
+      if (ch === "&" || ch === "|") {
         if (cur.trim()) segments.push(cur.trim());
         cur = "";
         continue;
@@ -274,6 +387,14 @@ function normalizeSegmentHead(seg) {
   // Strip POSIX inline env assignments: KEY=VAL cmd ...
   while (/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]+)\s+/.test(s)) {
     s = s.replace(/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]+)\s+/, "");
+  }
+  // Reject shell command wrappers (`env`, `command`, `nohup`, `eval`, `exec`, `sudo`, `xargs`, etc.)
+  if (
+    /^(?:env|command|nohup|builtin|eval|exec|sudo|xargs|nice|setsid|timeout|watch)(?:\.exe|\.cmd)?(?:\s|$)/i.test(
+      s,
+    )
+  ) {
+    return "";
   }
   // Normalize quoted executable path to basename + rest (e.g. "C:\...\opencode-cli.exe" test ...)
   const quotedExec = s.match(/^["']([^"']+)["'](\s+.*|$)/);
@@ -310,7 +431,10 @@ function isSingleVerificationSegment(rawSeg) {
   if (/^aisanity(?:\.mjs|\.js|\.cmd|\.exe)?\s+(?:verify|handoff-check|selftest)\b/i.test(s)) {
     return true;
   }
-  if (/^node(?:\.exe)?\s+(?:[^\s]+\s+)*--test(?:\s|$)/i.test(s)) {
+  if (
+    /^node(?:\.exe)?\s+--test(?:\s|$)/i.test(s) &&
+    !/(?:^|\s)(?:-e|--eval|-p|--print|-r|--require|--import|--loader)(?:\s|$|=)/i.test(s)
+  ) {
     return true;
   }
   if (/^opencode(?:-cli)?(?:\.exe)?\s+test(?:\s|$)/i.test(s)) {
@@ -373,84 +497,36 @@ function isSingleVerificationSegment(rawSeg) {
   return false;
 }
 
-function isMutatingShellSegment(rawSeg) {
+function isSingleReadOnlySegment(rawSeg) {
   const s = normalizeSegmentHead(rawSeg);
   if (!s) return false;
 
-  if (/^aisanity(?:\.mjs|\.js|\.cmd|\.exe)?\s+operator\b/i.test(s)) {
-    return true;
-  }
-
-  // Mutating autofix / write flags on linters & formatters
-  if (/(?:^|\s)(?:--fix|--write|--apply|--in-place)(?:\s|$|=)/.test(s)) {
-    return true;
-  }
-
-  // Direct filesystem mutation commands (POSIX + Windows CMD/PowerShell)
   if (
-    /^(?:rm|rmdir|del|erase|rd|ri|Remove-Item|mv|move|ren|rename|mi|Move-Item|cp|copy|xcopy|robocopy|cpi|Copy-Item|mkdir|md|ni|New-Item|touch|truncate|dd|install|ln|chmod|chown|chgrp|attrib|icacls|takeown|tee|Tee-Object|Set-Content|Add-Content|Clear-Content|Out-File|patch|gofmt|rustfmt)(?:\.exe|\.cmd)?(?:\s|$)/i.test(
+    /^aisanity(?:\.mjs|\.js|\.cmd|\.exe)?\s+(?:status|pins|pin|heal|verify|handoff-check|doctor|selftest)(?:\s|$)/i.test(
       s,
     )
   ) {
     return true;
   }
-  if (/^curl(?:\.exe)?\s+.*(?:^|\s)(?:-o|-O|--output)(?:\s|$|=)/i.test(s)) {
+  if (
+    /^(?:ls|dir|pwd|cat|head|tail|wc|stat|file|which|where|Get-Location|Get-ChildItem|Get-Content|Select-String)(?:\.exe)?(?:\s|$)/i.test(
+      s,
+    )
+  ) {
     return true;
   }
-  if (/^(?:wget|Invoke-WebRequest|iwr)(?:\.exe)?\s+.*(?:^|\s)(?:-O|--output-document|-OutFile)(?:\s|$|=)/i.test(s)) {
+  if (/^(?:rg|grep)(?:\.exe)?(?:\s|$)/i.test(s)) {
     return true;
   }
-
-  // In-place stream editors & inline script evals
-  if (/^sed(?:\.exe)?\s+(?:[^\s]+\s+)*(?:-[A-Za-z]*i|--in-place)\b/i.test(s)) {
-    return true;
-  }
-  if (/^perl(?:\.exe)?\s+(?:[^\s]+\s+)*-[A-Za-z]*(?:i|e)\b/i.test(s)) {
-    return true;
-  }
-  if (/^awk(?:\.exe)?\s+.*\binplace\b/i.test(s)) {
-    return true;
-  }
-  if (/^(?:node|bun|deno)(?:\.exe)?\s+(?:[^\s]+\s+)*(?:-e|--eval|-p|--print)(?:\s|$)/i.test(s)) {
-    return true;
-  }
-  if (/^(?:python3?|py|ruby|php)(?:\.exe)?\s+(?:[^\s]+\s+)*-(?:c|r)(?:\s|$)/i.test(s)) {
-    return true;
-  }
-  if (/^(?:sh|bash|zsh|pwsh|powershell|cmd)(?:\.exe)?\s+(?:\/c|-c|-Command)\b/i.test(s)) {
-    return true;
-  }
-  if (/^find\b/i.test(s) && /(?:^|\s)-(?:delete|exec|execdir|ok|okdir|fprint|fls)\b/.test(s)) {
-    return true;
-  }
-
-  // Git: allow only strictly read-only subcommands
-  if (/^git(?:\.exe)?(?:\s|$)/i.test(s)) {
-    if (
-      /^git(?:\.exe)?\s+(?:status|diff|log|show|rev-parse|ls-files|grep|blame|shortlog|describe)(?:\s|$)/i.test(
-        s,
-      ) ||
-      /^git(?:\.exe)?\s+branch\s+(?:--show-current|-a|-r|--list)(?:\s|$)/i.test(s) ||
-      /^git(?:\.exe)?\s+remote\s+-v(?:\s|$)/i.test(s) ||
-      /^git(?:\.exe)?\s+config\s+(?:--get|--list)(?:\s|$)/i.test(s)
-    ) {
+  if (/^find(?:\.exe)?(?:\s|$)/i.test(s)) {
+    if (/(?:^|\s)-(?:delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)\b/i.test(s)) {
       return false;
     }
     return true;
   }
-
-  // Package & build tool mutating subcommands
   if (
-    /^(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+(?:install|i|ci|add|remove|rm|uninstall|un|update|up|init|create|link|unlink|publish|pack|patch)(?:\s|$)/i.test(
-      s,
-    )
-  ) {
-    return true;
-  }
-  if (
-    /^(?:pip3?|uv|poetry|cargo|go|dotnet|gem|composer)(?:\.exe|\.cmd)?\s+(?:install|add|remove|uninstall|init|new|clean|fix|fmt)(?:\s|$)/i.test(
-      s,
-    )
+    /^git(?:\.exe)?\s+(?:status|diff|log|show|rev-parse)(?:\s|$)/i.test(s) ||
+    /^git(?:\.exe)?\s+branch(?:\s+(?:--show-current|-a|--all|-r|--remotes|--list|-v|-vv))?$/i.test(s)
   ) {
     return true;
   }
@@ -468,15 +544,15 @@ export function isVerificationCommand(cmd) {
   if (segments.length === 0) return false;
 
   let verifyCount = 0;
-  for (const seg of segments) {
-    if (isPureEnvOrCdSegment(seg)) continue;
+  const allValid = segments.every((seg) => {
+    if (isPureEnvOrCdSegment(seg)) return true;
     if (isSingleVerificationSegment(seg)) {
       verifyCount += 1;
-      continue;
+      return true;
     }
     return false;
-  }
-  return verifyCount > 0;
+  });
+  return allValid && verifyCount > 0;
 }
 
 export function isRecoveryShellCommand(cmd) {
@@ -489,18 +565,15 @@ export function isRecoveryShellCommand(cmd) {
   if (segments.length === 0) return false;
 
   let actionCount = 0;
-  for (const seg of segments) {
-    if (isPureEnvOrCdSegment(seg)) continue;
-    if (isSingleVerificationSegment(seg)) {
+  const allValid = segments.every((seg) => {
+    if (isPureEnvOrCdSegment(seg)) return true;
+    if (isSingleVerificationSegment(seg) || isSingleReadOnlySegment(seg)) {
       actionCount += 1;
-      continue;
+      return true;
     }
-    if (isMutatingShellSegment(seg)) {
-      return false;
-    }
-    actionCount += 1;
-  }
-  return actionCount > 0;
+    return false;
+  });
+  return allValid && actionCount > 0;
 }
 
 function buildProtectedDirs(rawHome, canonHome) {
@@ -554,10 +627,10 @@ function isProtectedFileTarget(absPath, protectedDirs) {
     if (norm.endsWith("/.ai-sanity") || norm.includes("/.ai-sanity/")) {
       return true;
     }
-    if (/\/(?:\.config\/)?opencode\/plugins\/ai-sanity[^/]*(?:\/|$)/.test(norm)) {
+    if (/\/(?:\.config\/opencode|\.opencode|opencode)\/plugins\/ai-sanity[^/]*(?:\/|$)/.test(norm)) {
       return true;
     }
-    if (norm.endsWith("/.config/opencode/opencode.json") || norm.endsWith("/opencode/opencode.json")) {
+    if (norm.endsWith("/opencode.json") || norm.endsWith("/opencode.jsonc")) {
       return true;
     }
     if (norm.endsWith("/.claude/settings.json") || norm.endsWith("/.claude/settings.local.json")) {
@@ -571,7 +644,8 @@ function isProtectedFileTarget(absPath, protectedDirs) {
 }
 
 function referencesProtectedTokens(cmd, protectedDirs) {
-  const norm = cmd.replace(/\\/g, "/").toLowerCase();
+  const rawLower = cmd.toLowerCase();
+  const norm = rawLower.replace(/\\/g, "/");
   if (/\baisanity(?:\.[a-z0-9]+)?\s+operator\b/.test(norm)) {
     return true;
   }
@@ -586,10 +660,10 @@ function referencesProtectedTokens(cmd, protectedDirs) {
   if (/(?:^|[\s"'=/~])\.ai-sanity(?:$|[\s"'/])/.test(norm)) {
     return true;
   }
-  if (norm.includes(".config/opencode/plugins/ai-sanity")) {
+  if (/(?:\.config[\\/])?\.?opencode[\\/]plugins[\\/]ai-sanity/.test(rawLower)) {
     return true;
   }
-  if (norm.includes(".config/opencode/opencode.json")) {
+  if (/(?:^|[\s"'=/\\])opencode\.jsonc?\b/.test(rawLower)) {
     return true;
   }
   if (norm.includes(".claude/settings.json") || norm.includes(".claude/settings.local.json")) {
@@ -675,20 +749,6 @@ function resolveTargetAbsPath(workspaceCanon, pathArg) {
     : path.resolve(workspaceCanon, pathArg);
 }
 
-function collectExtraEditPaths(rawInput) {
-  const unwrapped = unwrapInputEnvelope(rawInput);
-  if (!Array.isArray(unwrapped.edits)) return [];
-  const extras = [];
-  for (const item of unwrapped.edits) {
-    if (!item || typeof item !== "object") continue;
-    const p = item.path ?? item.filePath ?? item.file_path ?? item.target_file ?? null;
-    if (p != null && String(p).trim() !== "") {
-      extras.push(String(p));
-    }
-  }
-  return extras;
-}
-
 export function createEngine({ homeDir } = {}) {
   const rawHome = homeDir ?? process.env.AISANITY_HOME ?? path.join(os.homedir(), ".ai-sanity");
   const ledger = openLedger({ homeDir: rawHome });
@@ -701,6 +761,7 @@ export function createEngine({ homeDir } = {}) {
       let resolved = null;
       const rawInput = ctx?.input ?? ctx?.args ?? ctx?.output?.args ?? ctx?.tool_input ?? {};
       const target = normalizeToolTarget(ctx?.toolName, rawInput);
+      const mutationTargets = extractMutationTargets(target.kind, rawInput);
 
       try {
         // Guard 0a — Tamper Self-Defense (check chain before mutating/shell calls)
@@ -757,17 +818,13 @@ export function createEngine({ homeDir } = {}) {
         // Guard 0b — Protected-Path Self-Defense
         if (!ledger.hasActiveOperatorLease()) {
           if (target.kind === "write" || target.kind === "edit") {
-            const allPathArgs = [
-              ...(target.pathArg ? [target.pathArg] : []),
-              ...collectExtraEditPaths(rawInput),
-            ];
-            for (const pArg of allPathArgs) {
-              const absPath = resolveTargetAbsPath(workspaceCanon, pArg);
+            for (const mt of mutationTargets) {
+              const absPath = resolveTargetAbsPath(workspaceCanon, mt.pathArg);
               if (isProtectedFileTarget(absPath, protectedDirs)) {
                 blockWithGate(
                   GATE_CODES.PROTECTED_PATH,
-                  `Mutation of protected path '${pArg}' is locked without an active human operator lease.`,
-                  { targetPath: pArg },
+                  `Mutation of protected path '${mt.pathArg}' is locked without an active human operator lease.`,
+                  { targetPath: mt.pathArg },
                 );
               }
             }
@@ -784,44 +841,50 @@ export function createEngine({ homeDir } = {}) {
 
         // Guard 1 — Identical Repeat-Call Loop Block
         const sessionEvents = ledger.listSessionEvents(workspaceId, sessionId, agentId);
-        const recentToolCalls = [];
+        const recentInvocations = [];
         for (const ev of sessionEvents) {
           if (ev.kind === "heal_sync") {
-            recentToolCalls.length = 0;
+            recentInvocations.length = 0;
             continue;
           }
           if (
-            ev.kind === "read_obs" ||
-            ev.kind === "write_obs" ||
-            ev.kind === "tool_ok" ||
-            ev.kind === "tool_error" ||
-            ev.kind === "verify_pass" ||
-            ev.kind === "verify_fail"
+            ev.kind !== "read_obs" &&
+            ev.kind !== "write_obs" &&
+            ev.kind !== "tool_ok" &&
+            ev.kind !== "tool_error" &&
+            ev.kind !== "verify_pass" &&
+            ev.kind !== "verify_fail"
           ) {
-            recentToolCalls.push(ev);
-          }
-        }
-
-        if (recentToolCalls.length >= 2) {
-          const last1 = recentToolCalls[recentToolCalls.length - 1];
-          const last2 = recentToolCalls[recentToolCalls.length - 2];
-          let p1 = {};
-          let p2 = {};
-          try {
-            p1 = JSON.parse(last1.payload_json || "{}");
-          } catch {
-            p1 = {};
-          }
-          try {
-            p2 = JSON.parse(last2.payload_json || "{}");
-          } catch {
-            p2 = {};
+            continue;
           }
 
-          const progressed = (ev, p) =>
+          let p = {};
+          try {
+            p = JSON.parse(ev.payload_json || "{}");
+          } catch {
+            p = {};
+          }
+
+          const evProgressed =
             ev.kind === "verify_pass" ||
             (ev.kind === "write_obs" && p.digestChanged === true) ||
             (ev.kind === "read_obs" && p.obsChanged === true);
+
+          const prevInv = recentInvocations[recentInvocations.length - 1];
+          if (prevInv && p.invocationId && prevInv.invocationId === p.invocationId) {
+            prevInv.progressed = prevInv.progressed || evProgressed;
+          } else {
+            recentInvocations.push({
+              callSig: p.callSig ?? null,
+              invocationId: p.invocationId ?? null,
+              progressed: evProgressed,
+            });
+          }
+        }
+
+        if (recentInvocations.length >= 2) {
+          const last1 = recentInvocations[recentInvocations.length - 1];
+          const last2 = recentInvocations[recentInvocations.length - 2];
 
           let isRefreshingStaleRead = false;
           if (target.kind === "read" && target.pathArg) {
@@ -840,10 +903,10 @@ export function createEngine({ homeDir } = {}) {
 
           if (
             !isRefreshingStaleRead &&
-            p1.callSig === target.callSig &&
-            p2.callSig === target.callSig &&
-            !progressed(last1, p1) &&
-            !progressed(last2, p2)
+            last1.callSig === target.callSig &&
+            last2.callSig === target.callSig &&
+            !last1.progressed &&
+            !last2.progressed
           ) {
             blockWithGate(
               GATE_CODES.REPEAT_CALL_BLOCK,
@@ -853,37 +916,39 @@ export function createEngine({ homeDir } = {}) {
           }
         }
 
-        // Guard 2 — Call-Level File Observation Discipline
-        if ((target.kind === "write" || target.kind === "edit") && target.pathArg) {
-          const absPath = resolveTargetAbsPath(workspaceCanon, target.pathArg);
-          const relPath = toWorkspaceRelPath(workspaceCanon, absPath);
-          if (relPath !== null && relPath !== "") {
-            const exists = fs.existsSync(absPath);
-            if (!exists) {
-              if (target.kind === "edit") {
-                blockWithGate(
-                  GATE_CODES.FILE_MISSING,
-                  `Target file '${relPath}' does not exist on disk. Check directory paths or use write to create a new file.`,
-                  { relPath },
-                );
-              }
-            } else {
-              const obs = ledger.getObservation(workspaceId, sessionId, agentId, relPath);
-              if (!obs) {
-                blockWithGate(
-                  GATE_CODES.UNREAD_WRITE,
-                  `Target file '${relPath}' exists on disk and has not been read by this agent in this session. Read it first.`,
-                  { relPath },
-                );
-              }
-              const disk = computeFileDigest(absPath);
-              ledger.upsertCachedFile(workspaceId, relPath, disk);
-              if (disk.digest !== obs.obs_digest) {
-                blockWithGate(
-                  GATE_CODES.STALE_READ,
-                  `Target file '${relPath}' changed on disk since your last read (obs=${obs.obs_digest.slice(0, 15)}, now=${disk.digest.slice(0, 15)}). Read current file contents before editing.`,
-                  { relPath, obsDigest: obs.obs_digest, diskDigest: disk.digest },
-                );
+        // Guard 2 — Call-Level File Observation Discipline (across all target files)
+        if ((target.kind === "write" || target.kind === "edit") && mutationTargets.length > 0) {
+          for (const mt of mutationTargets) {
+            const absPath = resolveTargetAbsPath(workspaceCanon, mt.pathArg);
+            const relPath = toWorkspaceRelPath(workspaceCanon, absPath);
+            if (relPath !== null && relPath !== "") {
+              const exists = fs.existsSync(absPath);
+              if (!exists) {
+                if (mt.op === "edit") {
+                  blockWithGate(
+                    GATE_CODES.FILE_MISSING,
+                    `Target file '${relPath}' does not exist on disk. Check directory paths or use write to create a new file.`,
+                    { relPath },
+                  );
+                }
+              } else {
+                const obs = ledger.getObservation(workspaceId, sessionId, agentId, relPath);
+                if (!obs) {
+                  blockWithGate(
+                    GATE_CODES.UNREAD_WRITE,
+                    `Target file '${relPath}' exists on disk and has not been read by this agent in this session. Read it first.`,
+                    { relPath },
+                  );
+                }
+                const disk = computeFileDigest(absPath);
+                ledger.upsertCachedFile(workspaceId, relPath, disk);
+                if (disk.digest !== obs.obs_digest) {
+                  blockWithGate(
+                    GATE_CODES.STALE_READ,
+                    `Target file '${relPath}' changed on disk since your last read (obs=${obs.obs_digest.slice(0, 15)}, now=${disk.digest.slice(0, 15)}). Read current file contents before editing.`,
+                    { relPath, obsDigest: obs.obs_digest, diskDigest: disk.digest },
+                  );
+                }
               }
             }
           }
@@ -1070,43 +1135,62 @@ export function createEngine({ homeDir } = {}) {
           }
         }
 
-        if ((target.kind === "write" || target.kind === "edit") && absPath && relPath) {
-          const prevObs = ledger.getObservation(workspaceId, sessionId, agentId, relPath);
-          const prevCached = ledger.getCachedFile(workspaceId, relPath);
-          const prevDigest = prevObs?.obs_digest ?? prevCached?.digest ?? "missing";
-          const disk = computeFileDigest(absPath);
-          ledger.upsertCachedFile(workspaceId, relPath, disk);
-          const digestChanged = disk.digest !== prevDigest;
-
-          const ev = ledger.appendEvent({
-            workspaceId,
-            sessionId,
-            agentId,
-            kind: "write_obs",
-            toolName: String(ctx?.toolName ?? ""),
-            relPath,
-            byteEstimate,
-            payload: {
-              callSig: target.callSig,
-              prevDigest,
-              digest: disk.digest,
-              digestChanged,
-            },
-          });
-
-          if (disk.exists) {
-            ledger.upsertObservation({
-              workspaceId,
-              sessionId,
-              agentId,
-              relPath,
-              digestInfo: disk,
-              seq: ev.seq,
-            });
-          } else {
-            ledger.deleteObservation(workspaceId, sessionId, agentId, relPath);
+        if (target.kind === "write" || target.kind === "edit") {
+          const mutationTargets = extractMutationTargets(target.kind, rawInput);
+          const wsTargets = [];
+          for (const mt of mutationTargets) {
+            const mAbs = resolveTargetAbsPath(workspaceCanon, mt.pathArg);
+            const mRel = toWorkspaceRelPath(workspaceCanon, mAbs);
+            if (mRel !== null && mRel !== "") {
+              wsTargets.push({ absPath: mAbs, relPath: mRel });
+            }
           }
-          return { ok: true, kind: "write_obs", seq: ev.seq };
+
+          if (wsTargets.length > 0) {
+            const invocationId = crypto.randomBytes(6).toString("hex");
+            let lastSeq = 0;
+            for (let idx = 0; idx < wsTargets.length; idx++) {
+              const item = wsTargets[idx];
+              const prevObs = ledger.getObservation(workspaceId, sessionId, agentId, item.relPath);
+              const prevCached = ledger.getCachedFile(workspaceId, item.relPath);
+              const prevDigest = prevObs?.obs_digest ?? prevCached?.digest ?? "missing";
+              const disk = computeFileDigest(item.absPath);
+              ledger.upsertCachedFile(workspaceId, item.relPath, disk);
+              const digestChanged = disk.digest !== prevDigest;
+
+              const ev = ledger.appendEvent({
+                workspaceId,
+                sessionId,
+                agentId,
+                kind: "write_obs",
+                toolName: String(ctx?.toolName ?? ""),
+                relPath: item.relPath,
+                byteEstimate: idx === 0 ? byteEstimate : 0,
+                payload: {
+                  callSig: target.callSig,
+                  invocationId,
+                  prevDigest,
+                  digest: disk.digest,
+                  digestChanged,
+                },
+              });
+              lastSeq = ev.seq;
+
+              if (disk.exists) {
+                ledger.upsertObservation({
+                  workspaceId,
+                  sessionId,
+                  agentId,
+                  relPath: item.relPath,
+                  digestInfo: disk,
+                  seq: ev.seq,
+                });
+              } else {
+                ledger.deleteObservation(workspaceId, sessionId, agentId, item.relPath);
+              }
+            }
+            return { ok: true, kind: "write_obs", seq: lastSeq };
+          }
         }
 
         if (target.kind === "shell" && target.command && isVerificationCommand(target.command)) {
