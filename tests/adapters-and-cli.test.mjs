@@ -553,3 +553,65 @@ test("CLI covers pins/unpin, heal, verify, handoff-check (78->0), exec (77 witho
     fs.rmSync(rootTmp, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------------------
+// Regression: the LIVE OpenCode 2.4.1 host exposes the workspace as
+// ctx.location.directory and never sets ctx.directory. Reading only ctx.directory
+// silently fall back to process.cwd(), so the engine resolved the wrong
+// workspace and the gate never fired in a real session.
+test("plugin resolves the workspace from ctx.location.directory (live host shape)", async () => {
+  const homeDir = mkTmp("ais-loc-home-");
+  const wsDir = mkTmp("ais-loc-ws-");
+  const otherDir = mkTmp("ais-loc-other-");
+  const target = path.join(wsDir, "cfg.ts");
+  fs.writeFileSync(target, "export const a = 1;\n");
+
+  const hooks = {};
+  const plugin = createOpenCodePlugin({ homeDir });
+  const prevCwd = process.cwd();
+  try {
+    // Run from an unrelated directory, exactly like the CLI does.
+    process.chdir(otherDir);
+
+    await plugin.setup({
+      // The real host shape: location.directory, no directory/worktree/cwd.
+      location: { directory: wsDir, project: { id: "p", directory: wsDir, canonical: wsDir } },
+      tool: {
+        hook: async (name, fn) => {
+          hooks[name] = fn;
+        },
+        transform: async () => {},
+      },
+      session: { hook: async () => {} },
+      event: { subscribe: async () => {} },
+    });
+
+    // A single-argument hook call, `id` (not callID), as the host delivers it.
+    const ev = {
+      tool: "write",
+      info: { name: "write", id: "write" },
+      codemode: false,
+      sessionID: "ses_loc",
+      agent: "build",
+      messageID: "msg_1",
+      id: "call-x-0-0",
+      input: { path: target, content: "export const a = 2;\n" },
+    };
+
+    assert.throws(
+      () => hooks["execute.before"](ev),
+      /AISANITY_GATE:UNREAD_WRITE/,
+      "the gate must fire against the workspace the host reports, not process.cwd()",
+    );
+  } finally {
+    process.chdir(prevCwd);
+    // Windows keeps the SQLite handle briefly after close; retry then ignore.
+    for (const dir of [homeDir, wsDir, otherDir]) {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      } catch {
+        /* temp cleanup only */
+      }
+    }
+  }
+});

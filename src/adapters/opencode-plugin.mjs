@@ -115,7 +115,7 @@ function buildPluginTools(engine, defaultCwd) {
 
 function extractEventMeta(ev, baseCwd) {
   return {
-    workspaceCwd: ev?.directory ?? ev?.cwd ?? ev?.workspaceCwd ?? baseCwd,
+    workspaceCwd: ev?.directory ?? ev?.cwd ?? ev?.workspaceCwd ?? ev?.location?.directory ?? baseCwd,
     sessionId: ev?.sessionID ?? ev?.sessionId ?? ev?.session_id ?? "default",
     agentId: ev?.agent ?? ev?.agentID ?? ev?.agentId ?? ev?.agent_id ?? "main",
     parentSessionId: ev?.parentSessionID ?? ev?.parentSessionId ?? ev?.parent_session_id ?? null,
@@ -138,7 +138,17 @@ export function createOpenCodePlugin({ homeDir, workspaceCwd } = {}) {
     id: "ai-sanity",
 
     async setup(ctx = {}) {
-      const baseCwd = workspaceCwd || ctx?.directory || ctx?.worktree || ctx?.cwd || process.cwd();
+      // The live 2.4.1 host exposes the workspace as ctx.location.directory and
+      // does NOT set ctx.directory. Falling through to process.cwd() silently
+      // pointed the engine at whatever directory the CLI was started from.
+      const baseCwd =
+        workspaceCwd ||
+        ctx?.location?.directory ||
+        ctx?.location?.project?.directory ||
+        ctx?.directory ||
+        ctx?.worktree ||
+        ctx?.cwd ||
+        process.cwd();
       const engine = createEngine({ homeDir: resolveHomeDir(homeDir) });
       const pendingCalls = new Map();
 
