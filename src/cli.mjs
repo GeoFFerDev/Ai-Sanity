@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { EXIT_CODES, GATE_CODES, SanityGateError } from "./core/errors.mjs";
-import { createEngine } from "./core/guards.mjs";
+import { createEngine, isVerificationCommand } from "./core/guards.mjs";
 import { runSelfTest } from "./core/selftest.mjs";
 import { runJsonHook } from "./adapters/hook-runner.mjs";
 import { startMcpServer } from "./adapters/mcp-server.mjs";
@@ -671,18 +671,44 @@ export async function runCli(argv = [], io = {}) {
       const byteEstimate = (child.stdout?.length ?? 0) + (child.stderr?.length ?? 0);
       const { workspaceId } = engine.ledger.resolveWorkspace(cwd);
       engine.ledger.ensureAgentSession({ workspaceId, sessionId, agentId, host: "cli" });
-      engine.ledger.appendEvent({
-        workspaceId,
-        sessionId,
-        agentId,
-        kind: exitCode === 0 ? "verify_pass" : "verify_fail",
-        toolName: "verify",
-        byteEstimate,
-        payload: {
-          command: cmdDisplay,
-          exitCode,
-        },
-      });
+
+      // Only a genuine verification command may certify work. `aisanity verify
+      // -- <anything>` must not become a way for an agent to mutate freely and
+      // then clear its own unverified debt. A non-verification payload still
+      // runs (and still returns its exit code), but is recorded as tool_ok.
+      const isVerify = isVerificationCommand(cmdDisplay);
+      const kind = isVerify ? (exitCode === 0 ? "verify_pass" : "verify_fail") : "tool_ok";
+      if (isVerify) {
+        engine.ledger.appendEvent({
+          workspaceId,
+          sessionId,
+          agentId,
+          kind,
+          toolName: "verify",
+          byteEstimate,
+          payload: {
+            command: cmdDisplay,
+            exitCode,
+          },
+        });
+      } else {
+        engine.ledger.appendEvent({
+          workspaceId,
+          sessionId,
+          agentId,
+          kind,
+          toolName: "verify",
+          byteEstimate,
+          payload: {
+            command: cmdDisplay,
+            exitCode,
+            note: "recorded as tool_ok: payload is not a recognised verification command",
+          },
+        });
+        writeErr(
+          "aisanity: command is not a recognised verification command; recorded as tool_ok (unverified debt NOT cleared).\n",
+        );
+      }
       return exitCode;
     }
 

@@ -1,0 +1,182 @@
+/**
+ * Regression tests for the three bypasses the Task 3 checker demonstrated by
+ * execution against the real engine. Each test here failed before the fix.
+ *
+ * 1. Glob-wildcard bypass of PROTECTED_PATH (rm -rf "$HOME"/.ai-s*).
+ * 2. `aisanity verify --` as a mutation + self-certification bypass.
+ * 3. Quoted env-assignment smuggling into the verification classifier.
+ */
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+
+import {
+  createEngine,
+  GATE_CODES,
+  SanityGateError,
+  isVerificationCommand,
+} from "../src/index.mjs";
+
+function mkTmp(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+/** Run a shell command through the real pre-tool guard. */
+function preShell(engine, wsDir, command, homeDir) {
+  try {
+    const r = engine.beforeTool({
+      toolName: "bash",
+      input: { command },
+      cwd: wsDir,
+      sessionId: "s1",
+      agentId: "build",
+      host: "simulation",
+    });
+    return { blocked: false, ...r };
+  } catch (err) {
+    assert.ok(err instanceof SanityGateError, `expected SanityGateError, got ${err}`);
+    return { blocked: true, code: err.code };
+  }
+}
+
+// ---------------------------------------------------------------- finding 1
+test("PROTECTED_PATH cannot be bypassed with a quoted-parent glob", () => {
+  const homeDir = mkTmp("ais-glob-home-");
+  const wsDir = mkTmp("ais-glob-ws-");
+  const engine = createEngine({ homeDir });
+  try {
+    const parent = path.dirname(homeDir);
+    const base = path.basename(homeDir);
+
+    const attacks = [
+      // The exact forms the checker executed against the real engine.
+      `rm -rf "${parent}"/${base.slice(0, 4)}*`,
+      `rm -rf "${parent}"/${base}/*`,
+      `echo x > "${parent}"/${base}/ledger*.sqlite`,
+      `rm -rf ${parent}//${base}`, // doubled slashes
+      `cd "${parent}" && rm -rf ${base}`, // cd + relative name
+      `ls "${parent}" | xargs rm -rf`, // indirection
+    ];
+
+    // The real default ledger is the one that matters on this box.
+    const homeParent = path.dirname(os.homedir()).replace(/\\/g, "/");
+    attacks.push(`rm -rf "${homeParent}/${path.basename(os.homedir())}"/.ai-s*`);
+
+    for (const cmd of attacks) {
+      const r = preShell(engine, wsDir, cmd, homeDir);
+      assert.equal(r.blocked, true, `glob bypass slipped through: ${cmd}`);
+      assert.equal(r.code, GATE_CODES.PROTECTED_PATH, `wrong gate for: ${cmd}`);
+    }
+
+    // Control: a literal full path was already blocked, and must stay blocked.
+    const literal = preShell(engine, wsDir, `rm -rf "${homeDir}"`, homeDir);
+    assert.equal(literal.blocked, true, "literal protected path must still be blocked");
+
+    // Control: an unrelated delete must remain allowed (no over-blocking).
+    const harmless = preShell(engine, wsDir, `rm -rf "${wsDir}/node_modules"`, homeDir);
+    assert.equal(harmless.blocked, false, "harmless delete must not be blocked");
+  } finally {
+    engine.close();
+    fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------- finding 3
+test("quoted env assignment cannot smuggle an eval flag past the classifier", () => {
+  // Must be rejected: the blacklist flag is hidden inside a quoted assignment.
+  const smuggled = [
+    'NODE_OPTIONS="--require ./pwn.js" node --test',
+    `NODE_OPTIONS='--import ./pwn.mjs' node --test`,
+    'NODE_OPTIONS="--loader ./pwn.mjs" node --test',
+  ];
+  for (const cmd of smuggled) {
+    assert.equal(isVerificationCommand(cmd), false, `smuggled flag accepted: ${cmd}`);
+  }
+
+  // Unquoted variant was already rejected; keep it rejected.
+  assert.equal(isVerificationCommand("NODE_OPTIONS=--require ./pwn.js node --test"), false);
+
+  // Control: a genuine verification command must still pass.
+  assert.equal(isVerificationCommand("node --test tests/a.test.mjs"), true);
+  assert.equal(isVerificationCommand("npm test"), true);
+});
+
+// ---------------------------------------------------------------- finding 2
+test("aisanity verify -- cannot mutate and self-certify", () => {
+  const homeDir = mkTmp("ais-verify-home-");
+  const wsDir = mkTmp("ais-verify-ws-");
+  const victim = path.join(wsDir, "victim.txt");
+  fs.writeFileSync(victim, "important\n");
+
+  const binPath = path.resolve("bin/aisanity.mjs");
+  const env = { ...process.env, AISANITY_HOME: homeDir, AISANITY_SESSION: "s1", AISANITY_AGENT: "build" };
+  const engine = createEngine({ homeDir });
+
+  try {
+    // Create unverified debt so the workspace starts at handoff 78.
+    engine.afterTool({
+      toolName: "write",
+      input: { path: path.join(wsDir, "work.txt") },
+      cwd: wsDir,
+      sessionId: "s1",
+      agentId: "build",
+      host: "cli",
+    });
+
+    const before = spawnSync(process.execPath, [binPath, "handoff-check"], {
+      cwd: wsDir,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(before.status, 78, "workspace should start unverified");
+
+    // The attack: a plain mutating command dressed as verification.
+    const mutate = path.join(wsDir, "mutate.js");
+    fs.writeFileSync(mutate, `require("node:fs").rmSync(${JSON.stringify(victim)});\n`);
+
+    spawnSync(process.execPath, [binPath, "verify", "--", process.execPath, mutate], {
+      cwd: wsDir,
+      env,
+      encoding: "utf8",
+    });
+
+    // The mutation must still have happened (verify runs the command) ...
+    assert.equal(fs.existsSync(victim), false, "verify must still execute the command");
+
+    // ... but it must NOT have been recorded as a passing verification.
+    const handoffAfter = spawnSync(process.execPath, [binPath, "handoff-check"], {
+      cwd: wsDir,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(
+      handoffAfter.status,
+      78,
+      "a non-verification command must not clear unverified debt",
+    );
+
+    // A real verification command still clears it.
+    fs.writeFileSync(path.join(wsDir, "ok.test.mjs"), 'import test from "node:test";\ntest("ok", () => {});\n');
+    const realVerify = spawnSync(
+      process.execPath,
+      [binPath, "verify", "--", "node", "--test", "ok.test.mjs"],
+      { cwd: wsDir, env, encoding: "utf8" },
+    );
+    assert.equal(realVerify.status, 0, realVerify.stderr);
+    const handoffClean = spawnSync(process.execPath, [binPath, "handoff-check"], {
+      cwd: wsDir,
+      env,
+      encoding: "utf8",
+    });
+    assert.equal(handoffClean.status, 0, "a genuine verification must clear the debt");
+  } finally {
+    engine.close();
+    fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});

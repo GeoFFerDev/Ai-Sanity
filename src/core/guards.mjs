@@ -420,6 +420,17 @@ function isPureEnvOrCdSegment(seg) {
 }
 
 function isSingleVerificationSegment(rawSeg) {
+  const original = rawSeg.trim();
+  if (!original) return false;
+
+  // The eval/loader blacklist must run against the ORIGINAL segment, not only
+  // the env-stripped head. Otherwise `NODE_OPTIONS="--require ./pwn.js" node
+  // --test` hides its injection flag inside a quoted assignment and the
+  // stripped head looks like a clean verification.
+  if (/(?:^|[\s"'=])(?:-e|--eval|-p|--print|-r|--require|--import|--loader)(?=[\s"'=]|$)/.test(original)) {
+    return false;
+  }
+
   const s = normalizeSegmentHead(rawSeg);
   if (!s) return false;
 
@@ -644,35 +655,64 @@ function isProtectedFileTarget(absPath, protectedDirs) {
 }
 
 function referencesProtectedTokens(cmd, protectedDirs) {
+  // Collapse backslash→slash AND duplicate slashes: `D://tmp//x` and the
+  // bash-quoted `"D:\\tmp\\x"` both normalize to the same path the guard
+  // already protects, so a doubled slash is not a bypass.
+  const normalize = (value) =>
+    String(value)
+      .toLowerCase()
+      .replace(/\\/g, "/")
+      .replace(/\/{2,}/g, "/")
+      // Quotes break a path into pieces the substring match cannot see:
+      // `"D:/tmp"/ledger` never contains `d:/tmp/ledger`. Removing them can
+      // only make this guard stricter, which is the safe direction.
+      .replace(/["']/g, "");
+
   const rawLower = cmd.toLowerCase();
-  const norm = rawLower.replace(/\\/g, "/");
-  if (/\baisanity(?:\.[a-z0-9]+)?\s+operator\b/.test(norm)) {
-    return true;
-  }
-  if (/\baisanity_home\b/.test(norm)) {
-    return true;
-  }
+  const norm = normalize(cmd);
+
+  if (/\baisanity(?:\.[a-z0-9]+)?\s+operator\b/.test(norm)) return true;
+  if (/\baisanity_home\b/.test(norm)) return true;
+  if (/(?:^|[\s"'=/~$])\.ai-sanity(?:$|[\s"'/])/.test(norm)) return true;
+  if (/(?:\.config[\\/])?\.?opencode[\\/]plugins[\\/]ai-sanity/.test(rawLower)) return true;
+  if (/(?:^|[\s"'=/\\])opencode\.jsonc?\b/.test(rawLower)) return true;
+  if (norm.includes(".claude/settings.json") || norm.includes(".claude/settings.local.json")) return true;
+  if (norm.includes(".cursor/hooks.json")) return true;
+
   for (const dir of protectedDirs) {
-    if (dir && norm.includes(dir)) {
-      return true;
+    if (!dir) continue;
+    const d = normalize(dir);
+    if (!d) continue;
+    if (norm.includes(d)) return true;
+
+    // Any completion of the protected directory — glob wildcard, `*`, `?`,
+    // `[…]`, or a command substitution — resolves to the same real path.
+    // Only a literal prefix THAT THE PROTECTED BASENAME ACTUALLY STARTS WITH
+    // counts, or `ais-*` would also condemn an unrelated `ais-ws-foo` dir.
+    const ancestor = d.slice(0, d.lastIndexOf("/"));
+    if (!ancestor || ancestor === d) continue;
+    const base = d.slice(d.lastIndexOf("/") + 1);
+    if (!base) continue;
+
+    const marker = `${ancestor}/`;
+    let from = 0;
+    while (true) {
+      const at = norm.indexOf(marker, from);
+      if (at < 0) break;
+      from = at + marker.length;
+      const rest = norm.slice(from);
+      const literal = rest.split(/[*?[]/)[0];
+      if (!literal) continue;
+      // `ais-x-abc` (exact) or `ais-` + `*` (would glob onto it) both match;
+      // `ais-ws-other/node_modules` does not.
+      if (base.startsWith(literal)) return true;
     }
   }
-  if (/(?:^|[\s"'=/~])\.ai-sanity(?:$|[\s"'/])/.test(norm)) {
-    return true;
-  }
-  if (/(?:\.config[\\/])?\.?opencode[\\/]plugins[\\/]ai-sanity/.test(rawLower)) {
-    return true;
-  }
-  if (/(?:^|[\s"'=/\\])opencode\.jsonc?\b/.test(rawLower)) {
-    return true;
-  }
-  if (norm.includes(".claude/settings.json") || norm.includes(".claude/settings.local.json")) {
-    return true;
-  }
-  if (norm.includes(".cursor/hooks.json")) {
-    return true;
-  }
   return false;
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function isSafeAisanityCliInvocation(cmd, protectedDirs) {
@@ -705,7 +745,81 @@ function isSafeAisanityCliInvocation(cmd, protectedDirs) {
 function isProtectedShellCommand(cmd, protectedDirs) {
   if (typeof cmd !== "string" || !cmd.trim()) return false;
   if (isSafeAisanityCliInvocation(cmd, protectedDirs)) return false;
-  return referencesProtectedTokens(cmd, protectedDirs);
+
+  // Piping a directory listing into a deleting verb can reach anything,
+  // including the ledger, without ever naming it. This is unprovable by
+  // static inspection, so it is refused rather than trusted.
+  if (refusesUnprovableIndirection(cmd)) return true;
+
+  if (referencesProtectedTokens(cmd, protectedDirs)) return true;
+  return resolvesIntoProtectedDir(cmd, protectedDirs);
+}
+
+function refusesUnprovableIndirection(cmd) {
+  const norm = String(cmd).toLowerCase().replace(/\\/g, "/").replace(/\/{2,}/g, "/");
+  // xargs/find fed a removing verb, with no explicit safe target.
+  const pipesIntoDestroyer = /\|\s*(?:xargs?|parallel)\b[^\n|]*\b(?:rm|del|erase|rd|rmdir|remove-item)\b/.test(norm);
+  if (pipesIntoDestroyer) return true;
+  const findDeletes = /\bfind(?:\.exe)?\b[^\n|]*-delete\b/.test(norm);
+  if (findDeletes) return true;
+  const findExecRm = /\bfind(?:\.exe)?\b[^\n|]*-exec\s+(?:rm|del)\b/.test(norm);
+  if (findExecRm) return true;
+  return false;
+}
+
+/**
+ * A relative path carries no protected token, so `cd <parent> && rm -rf
+ * <basename>` reads as innocent. Replay the `cd`s and resolve every bare
+ * relative token against the resulting directory before judging it.
+ */
+function resolvesIntoProtectedDir(cmd, protectedDirs) {
+  if (!protectedDirs || protectedDirs.length === 0) return false;
+  // A path that is only relative can still reach a protected dir, but only if
+  // the shell first walks into an ancestor. Do not try to evaluate globs.
+  let segments;
+  try {
+    segments = splitShellSegments(cmd);
+  } catch {
+    return true; // unparseable shells are refused, not trusted
+  }
+
+  for (const dir of protectedDirs) {
+    if (!dir) continue;
+    const d = String(dir).toLowerCase().replace(/\\/g, "/").replace(/\/{2,}/g, "/");
+    const parent = d.slice(0, d.lastIndexOf("/"));
+    const base = d.slice(d.lastIndexOf("/") + 1);
+    if (!base || !parent) continue;
+
+    for (let i = 0; i < segments.length; i++) {
+      const s = segments[i].trim();
+      if (!s) continue;
+
+      const cd = s.match(/^(?:cd|pushd|set-location)\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i);
+      if (!cd) continue;
+
+      const target = String(cd[1] ?? cd[2] ?? cd[3] ?? "")
+        .toLowerCase()
+        .replace(/\\/g, "/")
+        .replace(/\/{2,}/g, "")
+        .replace(/\/+$/, "");
+      // Only an exact parent match matters: that is the one directory from
+      // which a bare `<basename>` names a protected path.
+      if (target !== parent) continue;
+
+      for (let j = i + 1; j < segments.length; j++) {
+        const later = segments[j]
+          .toLowerCase()
+          .replace(/\\/g, "/")
+          .replace(/\/{2,}/g, "/");
+        // Bare relative reference to the protected basename, with or without
+        // a glob or trailing path.
+        if (new RegExp(`(?:^|[\\s"'\`|;&(])${escapeRegExp(base)}`).test(later)) return true;
+        // Any wildcard after the cd could match it.
+        if (/(?:^|[\s"'|;&(])[*?[]/.test(later) && later.includes("*")) return true;
+      }
+    }
+  }
+  return false;
 }
 
 function isPermittedBreakerOtherTool(toolName) {

@@ -110,7 +110,7 @@ function buildPluginTools(engine, defaultCwd) {
         return { content: JSON.stringify(res) };
       },
     },
-  ];
+  ].map((def) => ({ ...def, input: def.parameters }));
 }
 
 function extractEventMeta(ev, baseCwd) {
@@ -207,9 +207,19 @@ export function createOpenCodePlugin({ homeDir, workspaceCwd } = {}) {
 
       if (typeof ctx?.tool?.transform === "function") {
         await ctx.tool.transform((registry) => {
-          const scoped =
-            typeof registry?.namespace === "function" ? registry.namespace("aisanity") : null;
-          const target = scoped && typeof scoped.add === "function" ? scoped : registry;
+          // Documented V2 ToolEditor: namespace({name, description}) returns
+          // nothing, and definitions are added with editor.add(). Fall back to
+          // a scoped editor only if a host actually provides one.
+          let target = registry;
+          try {
+            const scoped =
+              typeof registry?.namespace === "function"
+                ? registry.namespace({ name: "aisanity", description: "Ai-Sanity cognitive vitals" })
+                : null;
+            if (scoped && typeof scoped.add === "function") target = scoped;
+          } catch {
+            target = registry;
+          }
           if (typeof target?.add === "function") {
             for (const def of buildPluginTools(engine, baseCwd)) {
               target.add(def);
@@ -219,7 +229,25 @@ export function createOpenCodePlugin({ homeDir, workspaceCwd } = {}) {
       }
 
       if (typeof ctx?.session?.hook === "function") {
-        await ctx.session.hook("context", (ev = {}, output) => {
+        // Registering an unsupported hook name could reject setup() and take
+        // the ENTIRE plugin down with it — including the pre-tool gate that is
+        // the whole point. Each optional hook is therefore isolated: if the
+        // host refuses it, we lose that anchor and keep the gate.
+        const safeHook = async (name, fn) => {
+          try {
+            await ctx.session.hook(name, fn);
+            return true;
+          } catch (err) {
+            try {
+              process.stderr.write(`[ai-sanity] optional hook "${name}" unavailable: ${err?.message ?? err}\n`);
+            } catch {
+              // Never let diagnostics break setup.
+            }
+            return false;
+          }
+        };
+
+        await safeHook("context", (ev = {}, output) => {
           try {
             const nudge = engine.buildContextNudge(extractEventMeta(ev, baseCwd));
             if (!nudge) return;
@@ -233,7 +261,7 @@ export function createOpenCodePlugin({ homeDir, workspaceCwd } = {}) {
           }
         });
 
-        await ctx.session.hook("compaction", (ev = {}, output) => {
+        await safeHook("compaction", (ev = {}, output) => {
           try {
             const anchors = engine.buildCompactionInjection(extractEventMeta(ev, baseCwd));
             if (Array.isArray(ev?.system)) {

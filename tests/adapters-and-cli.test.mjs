@@ -484,10 +484,20 @@ test("CLI covers pins/unpin, heal, verify, handoff-check (78->0), exec (77 witho
     assert.equal(healed.code, 0);
     assert.equal(JSON.parse(healed.out).vitals.x, 0);
 
+    // `node -e` is NOT a verification command (it is arbitrary code), so it
+    // must not be able to certify work. This was the self-certification bypass.
     const verFail = await execCli(["verify", "--", process.execPath, "-e", "process.exit(5)"]);
     assert.equal(verFail.code, 5);
+    const hcStillUnverified = await execCli(["handoff-check", "--json"]);
+    assert.equal(
+      hcStillUnverified.code,
+      EXIT_CODES.UNVERIFIED_HANDOFF,
+      "non-verification commands must not clear unverified debt",
+    );
 
-    const verPass = await execCli(["verify", "--", process.execPath, "-e", "process.exit(0)"]);
+    // A genuine verification command does certify.
+    fs.writeFileSync(path.join(wsDir, "probe.test.mjs"), 'import test from "node:test";\ntest("ok", () => {});\n');
+    const verPass = await execCli(["verify", "--", "node", "--test", "probe.test.mjs"]);
     assert.equal(verPass.code, 0);
 
     const hcClean = await execCli(["handoff-check", "--json"]);
