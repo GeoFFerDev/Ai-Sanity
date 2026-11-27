@@ -619,6 +619,26 @@ function buildProtectedDirs(rawHome, canonHome) {
   return Array.from(dirs);
 }
 
+/** True for the ledger home and the config that can disable this guard. */
+function isLedgerTarget(absPath, protectedDirs) {
+  const candidates = [path.resolve(absPath).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()];
+  try {
+    candidates.push(canonicalizePath(absPath).toLowerCase());
+  } catch {
+    // Use the resolved candidate only.
+  }
+  for (const norm of candidates) {
+    for (const dir of protectedDirs) {
+      if (norm === dir || norm.startsWith(`${dir}/`)) return true;
+    }
+    if (norm.endsWith("/.ai-sanity") || norm.includes("/.ai-sanity/")) return true;
+    // Rewriting these is how an agent would switch its own guard off.
+    if (norm.endsWith("/opencode.json") || norm.endsWith("/opencode.jsonc")) return true;
+    if (/\/(?:\.config\/opencode|\.opencode|opencode)\/plugins\/ai-sanity[^/]*(?:\/|$)/.test(norm)) return true;
+  }
+  return false;
+}
+
 function isProtectedFileTarget(absPath, protectedDirs) {
   const candidates = [
     path.resolve(absPath).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase(),
@@ -657,6 +677,10 @@ function isProtectedFileTarget(absPath, protectedDirs) {
 const DESTRUCTIVE_VERB_RE =
   /(?:^|[\s"'`|;&()])(?:rm|rmdir|rd|del|erase|remove-item|ri|shred|truncate|unlink|move-item|mv|copy-item|cp)\b/i;
 
+// Verbs that destroy working-tree files without naming them: `git clean -xdf`
+// removes untracked files (including the ledger) from wherever it runs.
+const GIT_DESTRUCTIVE_RE = /\bgit(?:\.exe)?\b[^\n|;&]*\b(?:clean\b[^\n|;&]*-[a-z]*[dfx]|reset\b[^\n|;&]*--hard|checkout\b[^\n|;&]*--\s)/i;
+
 // Anything the shell would resolve before the path is final. If a destructive
 // verb is present and one of these appears, the real target cannot be proven
 // by static inspection, so it is refused instead of guessed at.
@@ -679,7 +703,7 @@ function isAncestorOrEqual(candidate, dir) {
   return dir === c || dir.startsWith(`${c}/`);
 }
 
-function referencesProtectedTokens(cmd, protectedDirs) {
+function referencesProtectedTokens(cmd, protectedDirs, workspaceCanon) {
   // Collapse backslash→slash, duplicate slashes, quotes and dot segments, and
   // expand home forms. A quote splits the path so a contiguous match never
   // fires (`"D:/tmp"/ledger`); `~`, `$HOME` and `%USERPROFILE%` do the same.
@@ -696,7 +720,32 @@ function referencesProtectedTokens(cmd, protectedDirs) {
   };
 
   const rawLower = cmd.toLowerCase();
-  const hasDestroyer = DESTRUCTIVE_VERB_RE.test(cmd);
+  const hasDestroyer = DESTRUCTIVE_VERB_RE.test(cmd) || GIT_DESTRUCTIVE_RE.test(cmd);
+
+  // `git clean`/`reset --hard`/`checkout --` destroy untracked files across the
+  // whole working tree. Refuse only when that tree actually contains a
+  // protected directory — blocking it everywhere would break normal work.
+  if (GIT_DESTRUCTIVE_RE.test(cmd)) {
+    const tree = normalize(workspaceCanon || "");
+    if (tree) {
+      for (const dir of protectedDirs) {
+        if (!dir) continue;
+        const d = normalize(dir).replace(/\/+$/, "");
+        if (isAncestorOrEqual(tree, d) || d.startsWith(`${tree}/`)) return true;
+        // The ledger normally lives in the home dir, not the repo, but a
+        // repo-adjacent AISANITY_HOME must also be caught.
+        if (isAncestorOrEqual(d, `${tree}/.ai-sanity`)) return true;
+      }
+    }
+    // An explicit `git -C <dir>` over a protected ancestor is always refused.
+    const cFlag = norm.match(/\bgit\b[^\n|;&]*\s-c\s+([^\s]+)/);
+    if (cFlag) {
+      const target = normalize(cFlag[1]).replace(/\/+$/, "");
+      for (const dir of protectedDirs) {
+        if (dir && isAncestorOrEqual(target, normalize(dir))) return true;
+      }
+    }
+  }
 
   // Fail closed: a destructive command whose target depends on shell
   // expansion is unprovable, so it is refused rather than trusted.
@@ -709,6 +758,10 @@ function referencesProtectedTokens(cmd, protectedDirs) {
   const norm = normalize(cmd);
 
   if (/\baisanity(?:\.[a-z0-9]+)?\s+operator\b/.test(norm)) return true;
+  // Minting a lease programmatically is the same privilege as `operator
+  // unlock`, which requires a human TTY. Reaching into the ledger API to
+  // self-grant one would defeat that, so it is refused as shell access.
+  if (/\b(?:setoperatorlease|clearoperatorlease|openledger)\b/.test(norm)) return true;
   if (/\baisanity_home\b/.test(norm)) return true;
   if (/(?:^|[\s"'=/~$])\.ai-sanity(?:$|[\s"'/])/.test(norm)) return true;
   if (/(?:\.config[\\/])?\.?opencode[\\/]plugins[\\/]ai-sanity/.test(rawLower)) return true;
@@ -788,7 +841,7 @@ function isSafeAisanityCliInvocation(cmd, protectedDirs) {
   return true;
 }
 
-function isProtectedShellCommand(cmd, protectedDirs) {
+function isProtectedShellCommand(cmd, protectedDirs, workspaceCanon) {
   if (typeof cmd !== "string" || !cmd.trim()) return false;
   if (isSafeAisanityCliInvocation(cmd, protectedDirs)) return false;
 
@@ -797,7 +850,7 @@ function isProtectedShellCommand(cmd, protectedDirs) {
   // so it is refused — unless a human operator has explicitly unlocked.
   if (refusesUnprovableIndirection(cmd)) return true;
 
-  if (referencesProtectedTokens(cmd, protectedDirs)) return true;
+  if (referencesProtectedTokens(cmd, protectedDirs, workspaceCanon)) return true;
   return resolvesIntoProtectedDir(cmd, protectedDirs);
 }
 
@@ -976,17 +1029,23 @@ export function createEngine({ homeDir } = {}) {
         };
 
         // Guard 0b — Protected-Path Self-Defense
-        if (!ledger.hasActiveOperatorLease()) {
-          if (target.kind === "write" || target.kind === "edit") {
-            for (const mt of mutationTargets) {
-              const absPath = resolveTargetAbsPath(workspaceCanon, mt.pathArg);
-              if (isProtectedFileTarget(absPath, protectedDirs)) {
-                blockWithGate(
-                  GATE_CODES.PROTECTED_PATH,
-                  `Mutation of protected path '${mt.pathArg}' is locked without an active human operator lease.`,
-                  { targetPath: mt.pathArg },
-                );
-              }
+        // The LEDGER is never writable, lease or no lease: making this absolute
+        // contains the damage of a forged lease. Host hook configuration still
+        // honours the lease, because `aisanity init --claude/--cursor` is a
+        // legitimate human-invoked write to exactly those files.
+        if (target.kind === "write" || target.kind === "edit") {
+          for (const mt of mutationTargets) {
+            const absPath = resolveTargetAbsPath(workspaceCanon, mt.pathArg);
+            if (!isProtectedFileTarget(absPath, protectedDirs)) continue;
+            const isLedger = isLedgerTarget(absPath, protectedDirs);
+            if (isLedger || !ledger.hasActiveOperatorLease()) {
+              blockWithGate(
+                GATE_CODES.PROTECTED_PATH,
+                isLedger
+                  ? `Mutation of the Ai-Sanity ledger '${mt.pathArg}' is locked. Operator unlock never applies to the ledger.`
+                  : `Mutation of protected path '${mt.pathArg}' is locked without an active human operator lease.`,
+                { targetPath: mt.pathArg },
+              );
             }
           }
         }
@@ -996,10 +1055,10 @@ export function createEngine({ homeDir } = {}) {
         // blunt (a piped listing can reach anything), so a human who unlocked
         // may still run it; every path-token rule stays in force regardless.
         if (target.kind === "shell" && target.command) {
-          if (isProtectedShellCommand(target.command, protectedDirs)) {
+          if (isProtectedShellCommand(target.command, protectedDirs, workspaceCanon)) {
             const indirectionOnly =
               refusesUnprovableIndirection(target.command) &&
-              !referencesProtectedTokens(target.command, protectedDirs) &&
+              !referencesProtectedTokens(target.command, protectedDirs, workspaceCanon) &&
               !resolvesIntoProtectedDir(target.command, protectedDirs);
             if (!(indirectionOnly && ledger.hasActiveOperatorLease())) {
               blockWithGate(

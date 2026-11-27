@@ -118,7 +118,106 @@ test("quoted env assignment cannot smuggle an eval flag past the classifier", ()
   assert.equal(isVerificationCommand("npm test"), true);
 });
 
-// ---------------------------------------------------------------- finding 2
+// ---------------------------------------------------------------- round 3
+test("operator lease cannot unlock a named protected path or be self-granted", () => {
+  const homeDir = mkTmp("ais-lease-home-");
+  const wsDir = mkTmp("ais-lease-ws-");
+  const engine = createEngine({ homeDir });
+  const run = (input, tool = "bash") => {
+    try {
+      engine.beforeTool({
+        toolName: tool,
+        input,
+        cwd: wsDir,
+        sessionId: "s1",
+        agentId: "build",
+        host: "simulation",
+      });
+      return { blocked: false };
+    } catch (err) {
+      return { blocked: true, code: err.code };
+    }
+  };
+
+  try {
+    // The privilege is only checked for humans; a lease must not widen the
+    // ledger's own protections.
+    engine.ledger.setOperatorLease({ durationMs: 600_000, reason: "test" });
+    assert.equal(engine.ledger.hasActiveOperatorLease(), true, "lease should be active");
+
+    for (const target of [
+      path.join(homeDir, "ledger.sqlite"),
+      path.join(homeDir, "secret.key"),
+      path.join(wsDir, "opencode.json"),
+    ]) {
+      const r = run({ path: target, content: "pwn" }, "write");
+      assert.equal(r.blocked, true, `lease unlocked a write to ${target}`);
+      assert.equal(r.code, GATE_CODES.PROTECTED_PATH);
+    }
+
+    // Forging a lease from a shell command defeats the human-TTY gate.
+    for (const cmd of [
+      'node --input-type=module -e "x.setOperatorLease({})"',
+      'node -e "require(\'./src/core/ledger.mjs\').openLedger({}).setOperatorLease({})"',
+    ]) {
+      assert.equal(run({ command: cmd }).blocked, true, `lease self-grant allowed: ${cmd}`);
+    }
+
+    // The blunt indirection rules stay unlocked for a legitimately unlocked
+    // operator, which is the whole reason the lease exemption exists.
+    assert.equal(run({ command: "ls | xargs rm -f" }).blocked, false, "lease should permit blunt cleanup");
+  } finally {
+    engine.close();
+    fs.rmSync(homeDir, { recursive: true, force: true });
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test("git clean / reset --hard are refused when the ledger lives in that tree", () => {
+  // The ledger inside the repo is the case that actually destroys history.
+  const repoDir = mkTmp("ais-git-repo-");
+  const homeDir = path.join(repoDir, ".ai-sanity");
+  fs.mkdirSync(homeDir, { recursive: true });
+  const engine = createEngine({ homeDir });
+
+  const run = (command) => {
+    try {
+      engine.beforeTool({
+        toolName: "bash",
+        input: { command },
+        cwd: repoDir,
+        sessionId: "s1",
+        agentId: "build",
+        host: "simulation",
+      });
+      return { blocked: false };
+    } catch (err) {
+      return { blocked: true, code: err.code };
+    }
+  };
+
+  try {
+    for (const cmd of [
+      "git clean -xdf",
+      "git clean -fd",
+      "git reset --hard",
+      "git checkout -- .",
+      `git -C "${repoDir.replace(/\\/g, "/")}" clean -xdf`,
+    ]) {
+      const r = run(cmd);
+      assert.equal(r.blocked, true, `git destroy slipped through: ${cmd}`);
+      assert.equal(r.code, GATE_CODES.PROTECTED_PATH);
+    }
+
+    // Read-only git must stay usable.
+    assert.equal(run("git status").blocked, false, "git status must remain allowed");
+    assert.equal(run("git diff").blocked, false, "git diff must remain allowed");
+  } finally {
+    engine.close();
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
 test("aisanity verify -- cannot mutate and self-certify", () => {
   const homeDir = mkTmp("ais-verify-home-");
   const wsDir = mkTmp("ais-verify-ws-");
