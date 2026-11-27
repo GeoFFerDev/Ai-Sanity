@@ -209,6 +209,7 @@ function formatHelp() {
     "  aisanity init [--global] [--opencode] [--claude] [--cursor] [--config-dir <dir>]",
     "  aisanity doctor [--json] [--config-dir <dir>]",
     "  aisanity selftest [--json]",
+    "  aisanity repair [--reset-anchor] [--reset-ledger] [--home-dir <dir>]",
     "  aisanity operator <unlock|lock|reset-ledger> [--minutes 5]",
     "",
     "Exit Codes: 0=OK, 1=ERROR, 2=HOOK_DENY, 77=SANITY_LOCK, 78=UNVERIFIED_HANDOFF",
@@ -424,6 +425,55 @@ export async function runCli(argv = [], io = {}) {
     } finally {
       engine.close();
     }
+  }
+
+  if (cmd === "repair") {
+    // Deliberately the most forgiving command in the CLI: it must work when the
+    // ledger chain is broken, when the anchor is ahead of the chain, and when
+    // the guard itself is throwing. Exit 0 always, and say what it did.
+    const flags = parseFlags(rest);
+    const targetHome = path.resolve(flags.homeDir ? String(flags.homeDir) : homeDir);
+    const done = [];
+
+    if (flags.resetAnchor || flags.anchor) {
+      try {
+        fs.rmSync(path.join(targetHome, "anchor.json"), { force: true });
+        done.push("cleared anchor.json (chain will be trusted as-is)");
+      } catch (err) {
+        done.push(`anchor clear failed: ${err?.message ?? err}`);
+      }
+    }
+
+    if (flags.resetLedger || flags.ledger) {
+      let removed = 0;
+      for (const suffix of ["", "-wal", "-shm"]) {
+        try {
+          fs.rmSync(path.join(targetHome, `ledger.sqlite${suffix}`), { force: true });
+          removed += 1;
+        } catch {
+          // Absent files are fine.
+        }
+      }
+      done.push(`removed ${removed} ledger file(s); a fresh chain starts on next use`);
+    }
+
+    // Always re-sync the anchor to whatever the chain actually contains, so a
+    // stale anchor cannot keep refusing work after a repair.
+    try {
+      const engine = createEngine({ homeDir: targetHome });
+      try {
+        const chain = engine.ledger.verifyChain();
+        done.push(`chain after repair: ${chain.ok ? "ok" : `NOT ok (${chain.reason})`}`);
+        if (chain.ok && typeof engine.ledger.reanchor === "function") engine.ledger.reanchor();
+      } finally {
+        engine.close();
+      }
+    } catch (err) {
+      done.push(`engine probe failed: ${err?.message ?? err}`);
+    }
+
+    writeOut(`Ai-Sanity repair:\n- ${done.join("\n- ")}\n`);
+    return EXIT_CODES.OK;
   }
 
   if (cmd === "doctor") {

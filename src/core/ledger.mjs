@@ -108,6 +108,32 @@ CREATE INDEX IF NOT EXISTS idx_events_session_agent
   ON events (workspace_id, session_id, agent_id, seq);
 `;
 
+/**
+ * The out-of-database high-water mark. Deleting ledger.sqlite recreates an empty
+ * chain that validates from GENESIS, so this file is the only witness to
+ * whole-file erasure. Every read/write is best-effort: a missing or unreadable
+ * anchor must degrade to "unanchored", never to "refuse every tool call".
+ */
+function readAnchor(anchorPath) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(anchorPath, "utf8").replace(/^\uFEFF/, ""));
+    if (!raw || typeof raw !== "object") return null;
+    return { count: Number(raw.count) || 0, firstHmac: raw.firstHmac ? String(raw.firstHmac) : null };
+  } catch {
+    return null;
+  }
+}
+
+function writeAnchor(anchorPath, { count, firstHmac }) {
+  try {
+    const tmp = `${anchorPath}.tmp.${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify({ count, firstHmac }, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, anchorPath);
+  } catch {
+    // A failed anchor write must never block a tool call.
+  }
+}
+
 function loadOrCreateSecretKey(nativeHome) {
   const keyPath = path.join(nativeHome, "secret.key");
   try {
@@ -267,6 +293,11 @@ export function openLedger({ homeDir } = {}) {
 
   const secretKey = loadOrCreateSecretKey(nativeHome);
   const dbPath = path.join(nativeHome, "ledger.sqlite");
+  const anchorPath = path.join(nativeHome, "anchor.json");
+  // AISANITY_NO_ANCHOR=1 is the recovery switch: if the anchor itself ever
+  // refuses work, the operator can start the process without it instead of
+  // having to delete files by hand.
+  const theAnchor = process.env.AISANITY_NO_ANCHOR !== "1";
   const db = new DatabaseSync(dbPath);
   db.exec(SCHEMA_SQL);
 
@@ -353,6 +384,7 @@ export function openLedger({ homeDir } = {}) {
 
   const stmtLastEvent = db.prepare("SELECT seq, hmac FROM events ORDER BY seq DESC LIMIT 1");
   const stmtEventSeqMeta = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'events'");
+  const stmtFirstEvent = db.prepare("SELECT seq, hmac FROM events ORDER BY seq ASC LIMIT 1");
   const stmtInsertEvent = db.prepare(`
     INSERT INTO events (
       seq, ts, workspace_id, session_id, agent_id, kind, tool_name, rel_path, byte_estimate, payload_json, prev_hmac, hmac
@@ -638,6 +670,19 @@ export function openLedger({ homeDir } = {}) {
           prevHmac,
           hmac,
         );
+
+        // Advance the external high-water mark inside the same transaction, so
+        // a crash can lose at most the last event's anchor, never leave the
+        // anchor behind the chain.
+        if (theAnchor) {
+          const anchorNow = readAnchor(anchorPath);
+          const firstRow = stmtFirstEvent.get() ?? undefined;
+          writeAnchor(anchorPath, {
+            count: seq,
+            firstHmac: anchorNow?.firstHmac ?? (firstRow ? String(firstRow.hmac) : null),
+          });
+        }
+
         return { seq, hmac };
       });
     },
@@ -696,7 +741,39 @@ export function openLedger({ homeDir } = {}) {
         };
       }
 
+      // Whole-file erasure: deleting ledger.sqlite recreates an empty chain that
+      // validates from GENESIS. The external anchor is the only witness.
+      const anchor = theAnchor ? readAnchor(anchorPath) : null;
+      if (anchor && Number(anchor.count) > count) {
+        return {
+          ok: false,
+          count,
+          brokenSeq: count + 1,
+          reason: `ledger erased or replaced (anchor recorded ${anchor.count} events, found ${count})`,
+        };
+      }
+      if (anchor && anchor.firstHmac && count > 0) {
+        if (!safeHexEqual(anchor.firstHmac, String(rows[0].hmac))) {
+          return {
+            ok: false,
+            count,
+            brokenSeq: 1,
+            reason: "ledger history replaced (first event hmac differs from the anchored one)",
+          };
+        }
+      }
+
       return { ok: true, count };
+    },
+
+    /** Explicit human recovery: forget the anchor so a rebuilt chain is trusted. */
+    reanchor() {
+      try {
+        fs.rmSync(anchorPath, { force: true });
+      } catch {
+        // Nothing to clear.
+      }
+      return { ok: true };
     },
 
     addPin({ workspaceId = null, kind, content, createdBy = "operator" }) {
@@ -761,6 +838,9 @@ export function openLedger({ homeDir } = {}) {
           db.exec("DELETE FROM workspaces;");
         }
       });
+      // An intentional reset must also clear the anchor, or the tool would
+      // immediately report its own deliberate reset as tampering.
+      if (theAnchor) fs.rmSync(anchorPath, { force: true });
     },
 
     close() {

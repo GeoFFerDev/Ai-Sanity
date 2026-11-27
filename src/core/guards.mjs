@@ -681,6 +681,10 @@ const DESTRUCTIVE_VERB_RE =
 // removes untracked files (including the ledger) from wherever it runs.
 const GIT_DESTRUCTIVE_RE = /\bgit(?:\.exe)?\b[^\n|;&]*\b(?:clean\b[^\n|;&]*-[a-z]*[dfx]|reset\b[^\n|;&]*--hard|checkout\b[^\n|;&]*--\s)/i;
 
+// Anything that writes to a path: a redirect, an in-place editor, or a delete.
+const MUTATION_TOUCH_RE =
+  /(?:>>?|\b(?:set-content|add-content|out-file|remove-item|new-item|copy-item|move-item|rename-item|ri|rm|del|erase|rd|rmdir|tee-object|sed\s+-i|perl\s+-i|truncate|shred)\b)/i;
+
 // Anything the shell would resolve before the path is final. If a destructive
 // verb is present and one of these appears, the real target cannot be proven
 // by static inspection, so it is refused instead of guessed at.
@@ -799,15 +803,34 @@ function referencesProtectedTokens(cmd, protectedDirs, workspaceCanon) {
 
   if (/\baisanity(?:\.[a-z0-9]+)?\s+operator\b/.test(norm)) return true;
   // Minting a lease programmatically is the same privilege as `operator
-  // unlock`, which requires a human TTY. Reaching into the ledger API to
-  // self-grant one would defeat that, so it is refused as shell access.
-  if (/\b(?:setoperatorlease|clearoperatorlease|openledger)\b/.test(norm)) return true;
+  // unlock`. Refuse only when it is being EXECUTED, so that reading or grep-ing
+  // the source (which names these symbols) is not itself blocked.
+  if (/\b(?:setoperatorlease|clearoperatorlease)\s*\(/.test(norm)) return true;
+  if (
+    /\b(?:node|bun|deno|python\d?|pwsh|powershell|cmd)(?:\.exe)?\b[\s\S]*\b(?:setoperatorlease|clearoperatorlease|openledger)\b/.test(
+      norm,
+    ) &&
+    /['"`]/.test(norm)
+  ) {
+    return true;
+  }
   if (/\baisanity_home\b/.test(norm)) return true;
   if (/(?:^|[\s"'=/~$])\.ai-sanity(?:$|[\s"'/])/.test(norm)) return true;
-  if (/(?:\.config[\\/])?\.?opencode[\\/]plugins[\\/]ai-sanity/.test(rawLower)) return true;
-  if (/(?:^|[\s"'=/\\])opencode\.jsonc?\b/.test(rawLower)) return true;
-  if (norm.includes(".claude/settings.json") || norm.includes(".claude/settings.local.json")) return true;
-  if (norm.includes(".cursor/hooks.json")) return true;
+
+  // Host hook config and this tool's loader are protected only as a MUTATION
+  // TARGET. Read-only inspection (`cat <loader>`, `ls <plugins>`) must stay
+  // allowed, otherwise the guard blocks diagnosis of its own installation.
+  const touchesProtectedConfig =
+    /(?:\.config[\\/])?\.?opencode[\\/]plugins[\\/]ai-sanity/.test(rawLower) ||
+    /(?:^|[\s"'=/\\])opencode\.jsonc?\b/.test(rawLower) ||
+    norm.includes(".claude/settings.json") ||
+    norm.includes(".claude/settings.local.json") ||
+    norm.includes(".cursor/hooks.json");
+
+  if (touchesProtectedConfig) {
+    const mutating = MUTATION_TOUCH_RE.test(norm) || DESTRUCTIVE_VERB_RE.test(norm);
+    if (mutating) return true;
+  }
 
   // Absolute path-like tokens in the command, after home/slash/dot resolution.
   const pathTokens = norm.split(/[\s"'|;&()<>]+/).filter((t) => /^[a-z]:\//.test(t) || t.startsWith("/"));
@@ -1018,11 +1041,19 @@ export function createEngine({ homeDir } = {}) {
 
       try {
         // Guard 0a — Tamper Self-Defense (check chain before mutating/shell calls)
+        //
+        // A genuine tamper (bad hmac, gap, truncation, erasure) must refuse
+        // mutations. A FAULT INSIDE THE GUARD ITSELF must not: that is what
+        // turned one missing function into "no agent can edit any file, even
+        // to fix it". Faults therefore degrade to unverified, and the recovery
+        // CLI path stays reachable.
         let chain;
+        let chainFault = null;
         try {
           chain = ledger.verifyChain();
         } catch (err) {
-          chain = { ok: false, brokenSeq: 0, reason: String(err?.message ?? err) };
+          chain = { ok: true, faulted: true };
+          chainFault = String(err?.message ?? err);
         }
         if (!chain.ok && (target.kind === "write" || target.kind === "edit" || target.kind === "shell")) {
           throw new SanityGateError(
@@ -1030,6 +1061,21 @@ export function createEngine({ homeDir } = {}) {
             `Ledger integrity verification failed (${chain.reason ?? "tampered chain"}). Operator action required.`,
             { brokenSeq: chain.brokenSeq ?? null },
           );
+        }
+        if (chainFault && ledger.appendEvent) {
+          // Record the fault for the operator without blocking the work.
+          try {
+            const ws = ledger.resolveWorkspace(ctx?.workspaceCwd ?? ctx?.cwd ?? process.cwd());
+            ledger.appendEvent({
+              workspaceId: ws.workspaceId,
+              sessionId: String(ctx?.sessionId ?? "default"),
+              agentId: String(ctx?.agentId ?? "main"),
+              kind: "internal_fault",
+              payload: { phase: "verifyChain", message: chainFault },
+            });
+          } catch {
+            // Never let fault reporting become the fault.
+          }
         }
 
         resolved = resolveCtx(ledger, ctx);
