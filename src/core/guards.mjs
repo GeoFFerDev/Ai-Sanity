@@ -654,21 +654,58 @@ function isProtectedFileTarget(absPath, protectedDirs) {
   return false;
 }
 
+const DESTRUCTIVE_VERB_RE =
+  /(?:^|[\s"'`|;&()])(?:rm|rmdir|rd|del|erase|remove-item|ri|shred|truncate|unlink|move-item|mv|copy-item|cp)\b/i;
+
+// Anything the shell would resolve before the path is final. If a destructive
+// verb is present and one of these appears, the real target cannot be proven
+// by static inspection, so it is refused instead of guessed at.
+const DYNAMIC_EXPANSION_RE = /\$\(|`|\$\{|\$[A-Za-z_]|%[A-Za-z_][A-Za-z0-9_]*%|\$env:|~|\?/i;
+
+function expandKnownHome(value) {
+  const home = os.homedir().toLowerCase().replace(/\\/g, "/");
+  return value
+    .replace(/%userprofile%/gi, home)
+    .replace(/\$env:userprofile/gi, home)
+    .replace(/\$\{?home\}?/gi, home)
+    .replace(/(^|[\s"'=:(])~(?:[\\/]|(?=$))/g, `$1${home}`);
+}
+
+/** `candidate` is `dir` itself, or contains it as a strict subdirectory. */
+function isAncestorOrEqual(candidate, dir) {
+  if (!candidate || !dir) return false;
+  if (candidate === dir) return true;
+  const c = candidate.endsWith("/") ? candidate.slice(0, -1) : candidate;
+  return dir === c || dir.startsWith(`${c}/`);
+}
+
 function referencesProtectedTokens(cmd, protectedDirs) {
-  // Collapse backslash→slash AND duplicate slashes: `D://tmp//x` and the
-  // bash-quoted `"D:\\tmp\\x"` both normalize to the same path the guard
-  // already protects, so a doubled slash is not a bypass.
-  const normalize = (value) =>
-    String(value)
-      .toLowerCase()
-      .replace(/\\/g, "/")
-      .replace(/\/{2,}/g, "/")
-      // Quotes break a path into pieces the substring match cannot see:
-      // `"D:/tmp"/ledger` never contains `d:/tmp/ledger`. Removing them can
-      // only make this guard stricter, which is the safe direction.
-      .replace(/["']/g, "");
+  // Collapse backslash→slash, duplicate slashes, quotes and dot segments, and
+  // expand home forms. A quote splits the path so a contiguous match never
+  // fires (`"D:/tmp"/ledger`); `~`, `$HOME` and `%USERPROFILE%` do the same.
+  // Resolving them can only make this guard stricter, which is the safe way.
+  const normalize = (value) => {
+    const expanded = expandKnownHome(
+      String(value)
+        .toLowerCase()
+        .replace(/\\/g, "/")
+        .replace(/["']/g, ""),
+    );
+    // path.posix.normalize collapses //, /./ and /../ without touching case.
+    return path.posix.normalize(expanded.replace(/\/{2,}/g, "/"));
+  };
 
   const rawLower = cmd.toLowerCase();
+  const hasDestroyer = DESTRUCTIVE_VERB_RE.test(cmd);
+
+  // Fail closed: a destructive command whose target depends on shell
+  // expansion is unprovable, so it is refused rather than trusted.
+  if (hasDestroyer && DYNAMIC_EXPANSION_RE.test(cmd)) {
+    // `aisanity operator` is the documented human escape hatch and is checked
+    // above; nothing else gets a pass here.
+    return true;
+  }
+
   const norm = normalize(cmd);
 
   if (/\baisanity(?:\.[a-z0-9]+)?\s+operator\b/.test(norm)) return true;
@@ -679,33 +716,42 @@ function referencesProtectedTokens(cmd, protectedDirs) {
   if (norm.includes(".claude/settings.json") || norm.includes(".claude/settings.local.json")) return true;
   if (norm.includes(".cursor/hooks.json")) return true;
 
+  // Absolute path-like tokens in the command, after home/slash/dot resolution.
+  const pathTokens = norm.split(/[\s"'|;&()<>]+/).filter((t) => /^[a-z]:\//.test(t) || t.startsWith("/"));
+
   for (const dir of protectedDirs) {
     if (!dir) continue;
-    const d = normalize(dir);
+    const d = normalize(dir).replace(/\/+$/, "");
     if (!d) continue;
+
     if (norm.includes(d)) return true;
 
     // Any completion of the protected directory — glob wildcard, `*`, `?`,
-    // `[…]`, or a command substitution — resolves to the same real path.
-    // Only a literal prefix THAT THE PROTECTED BASENAME ACTUALLY STARTS WITH
-    // counts, or `ais-*` would also condemn an unrelated `ais-ws-foo` dir.
+    // `[…]` — resolves to the same real path. Only a literal prefix that the
+    // protected basename ACTUALLY starts with counts, or `ais-*` would also
+    // condemn an unrelated `ais-ws-foo` directory.
     const ancestor = d.slice(0, d.lastIndexOf("/"));
-    if (!ancestor || ancestor === d) continue;
     const base = d.slice(d.lastIndexOf("/") + 1);
-    if (!base) continue;
+    if (ancestor && base) {
+      const marker = `${ancestor}/`;
+      let from = 0;
+      while (true) {
+        const at = norm.indexOf(marker, from);
+        if (at < 0) break;
+        from = at + marker.length;
+        const literal = norm.slice(from).split(/[*?[]/)[0];
+        if (literal && base.startsWith(literal)) return true;
+      }
+    }
 
-    const marker = `${ancestor}/`;
-    let from = 0;
-    while (true) {
-      const at = norm.indexOf(marker, from);
-      if (at < 0) break;
-      from = at + marker.length;
-      const rest = norm.slice(from);
-      const literal = rest.split(/[*?[]/)[0];
-      if (!literal) continue;
-      // `ais-x-abc` (exact) or `ais-` + `*` (would glob onto it) both match;
-      // `ais-ws-other/node_modules` does not.
-      if (base.startsWith(literal)) return true;
+    // Deleting a parent deletes the ledger inside it. `rm -rf ~` or
+    // `rm -rf <workspace-parent>` destroys the protected child without ever
+    // naming it, so an ancestor target is refused when the verb destroys.
+    if (hasDestroyer) {
+      for (const token of pathTokens) {
+        const t = token.replace(/\/+$/, "");
+        if (isAncestorOrEqual(t, d)) return true;
+      }
     }
   }
   return false;
@@ -757,13 +803,13 @@ function isProtectedShellCommand(cmd, protectedDirs) {
 
 function refusesUnprovableIndirection(cmd) {
   const norm = String(cmd).toLowerCase().replace(/\\/g, "/").replace(/\/{2,}/g, "/");
-  // xargs/find fed a removing verb, with no explicit safe target.
-  const pipesIntoDestroyer = /\|\s*(?:xargs?|parallel)\b[^\n|]*\b(?:rm|del|erase|rd|rmdir|remove-item)\b/.test(norm);
-  if (pipesIntoDestroyer) return true;
-  const findDeletes = /\bfind(?:\.exe)?\b[^\n|]*-delete\b/.test(norm);
-  if (findDeletes) return true;
-  const findExecRm = /\bfind(?:\.exe)?\b[^\n|]*-exec\s+(?:rm|del)\b/.test(norm);
-  if (findExecRm) return true;
+  // A listing piped into any removing verb — xargs, parallel, Remove-Item,
+  // del, erase, ri — can reach anything without naming it.
+  const destroyer = "(?:rm|del|erase|rd|rmdir|remove-item|ri|unlink|shred)";
+  if (new RegExp(`\\|\\s*(?:xargs?|parallel)\\b[^\\n|]*\\b${destroyer}\\b`).test(norm)) return true;
+  if (new RegExp(`\\|\\s*${destroyer}\\b`).test(norm)) return true;
+  if (/\bfind(?:\.exe)?\b[^\n|]*-delete\b/.test(norm)) return true;
+  if (/\bfind(?:\.exe)?\b[^\n|]*-exec\s+(?:rm|del)\b/.test(norm)) return true;
   return false;
 }
 

@@ -60,6 +60,18 @@ test("PROTECTED_PATH cannot be bypassed with a quoted-parent glob", () => {
       `rm -rf ${parent}//${base}`, // doubled slashes
       `cd "${parent}" && rm -rf ${base}`, // cd + relative name
       `ls "${parent}" | xargs rm -rf`, // indirection
+
+      // Round 2 classes, all previously reach-proven by the checker.
+      `rm -rf ${parent}/./${base}`, // dot segment
+      `rm -rf $(echo ${parent})/${base}`, // command substitution
+      `rm -rf "${parent}/${base.slice(0, 6)}$(echo ${base.slice(6)})"`, // substitution inside the basename
+      `rm -rf ~/.ai-s*`, // tilde, unexpanded
+      `rm -rf $HOME/.ai-s*`, // $HOME, unexpanded
+      `cmd /c del /s /q "%USERPROFILE%\\.ai-s*"`, // %USERPROFILE%
+      `Remove-Item -Recurse -Force ~\\.ai-s*`, // PowerShell verb + tilde
+      `Get-ChildItem ${parent} -Recurse -File | Remove-Item -Force`, // PS pipeline
+      `rm -rf ${parent}`, // deleting the ANCESTOR destroys the ledger
+      `rm -rf "${path.dirname(os.homedir()).replace(/\\/g, "/")}/${path.basename(os.homedir())}"`, // deleting home
     ];
 
     // The real default ledger is the one that matters on this box.
