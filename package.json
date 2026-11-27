@@ -1,0 +1,20 @@
+{
+  "name": "ai-sanity",
+  "version": "0.1.0",
+  "description": "Deterministic cognitive vitals and pre-tool reality grounding for AI agents and subagents",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "bin": {
+    "aisanity": "./bin/aisanity.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs",
+    "./opencode": "./src/adapters/opencode-plugin.mjs"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  }
+}
